@@ -3,7 +3,8 @@
 globalThis.Z2AEffects = (() => {
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const copies = new WeakMap();
-  const toastConfig = { width: 208, gap: 8, maxVisible: 3, duration: 220, lifetime: 4000, errorLifetime: 6500 };
+  const docks = new WeakSet();
+  const toastConfig = { width: 288, gap: 8, maxVisible: 3, duration: 220, exitDuration: 160, lifetime: 4000, errorLifetime: 6500 };
   const exitingNotices = new Set();
   let region, stack, announcements, toastEasing, notices = [], announcementFrame = 0;
   let hovered = false, paused = false;
@@ -35,7 +36,8 @@ globalThis.Z2AEffects = (() => {
       finish();
       return;
     }
-    const animation = notice.element.animate(frames, { duration: toastConfig.duration, easing: toastEasing, fill: 'both' });
+    const duration = notice.element.classList.contains('out') ? toastConfig.exitDuration : toastConfig.duration;
+    const animation = notice.element.animate(frames, { duration, easing: toastEasing, fill: 'both' });
     notice.animation = animation;
     animation.finished.then(() => {
       if (notice.animation === animation) finish();
@@ -181,9 +183,63 @@ globalThis.Z2AEffects = (() => {
     return true;
   }
 
+  // One bubble follows the navigation instead of remounting a hint for each icon.
+  function dockHints(nav, positionPanel) {
+    if (docks.has(nav)) return;
+    docks.add(nav);
+    const buttons = [...nav.querySelectorAll('.dock-item')];
+    const tip = h('<span class="tooltip tooltip-compact dock-tooltip" aria-hidden="true" hidden></span>');
+    const popover = typeof tip.showPopover === 'function';
+    if (popover) tip.setAttribute('popover', 'manual');
+    document.body.append(tip);
+    let hovered = null;
+    const hide = () => {
+      if (popover && tip.matches(':popover-open')) tip.hidePopover();
+      tip.hidden = true;
+    };
+    const show = button => {
+      if (!button || button.disabled) return;
+      tip.textContent = button.getAttribute('aria-label');
+      tip.style.animationDelay = button.matches(':focus-visible') ? '0s' : '';
+      tip.hidden = false;
+      if (popover && !tip.matches(':popover-open')) tip.showPopover();
+      positionPanel(tip, button, false, { side: 'top', align: 'center' });
+    };
+    nav.addEventListener('pointerover', event => {
+      if (event.pointerType === 'touch') return;
+      const button = event.target.closest('.dock-item');
+      if (!button || button === hovered) return;
+      hovered = button;
+      show(button);
+    });
+    nav.addEventListener('pointerleave', () => {
+      hovered = null;
+      const focused = nav.querySelector('.dock-item:focus-visible');
+      if (focused) show(focused);
+      else hide();
+    });
+    nav.addEventListener('focusin', event => show(event.target.closest('.dock-item')));
+    nav.addEventListener('focusout', event => {
+      if (nav.contains(event.relatedTarget)) return;
+      if (hovered) show(hovered);
+      else hide();
+    });
+    nav.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { hide(); return; }
+      const index = buttons.indexOf(event.target.closest('.dock-item'));
+      if (index < 0 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+      buttons[next].focus({ preventScroll: true });
+    });
+    document.addEventListener('pointerdown', event => { if (!nav.contains(event.target)) hide(); });
+    window.addEventListener('resize', hide);
+    window.addEventListener('scroll', hide, true);
+  }
+
   function tabs(nav) {
     if (!nav) return;
-    const active = nav.querySelector('.tab.active');
+    const active = nav.querySelector('.tab.is-selected');
     if (!active) return;
     let indicator = nav.querySelector('.tab-indicator');
     const fresh = !indicator;
@@ -209,10 +265,10 @@ globalThis.Z2AEffects = (() => {
   function skeleton(page) {
     const line = (width = '100%', extra = '') => `<span class="skeleton-line ${extra}" style="width:${width}"></span>`;
     const card = `<div class="statcard skeleton-surface">${line('46%')}${line('64%', 'skeleton-value')}${line('72%')}</div>`;
-    const chart = `<div class="skeleton-surface skeleton-chart">${line('22%')}${line('44%', 'skeleton-value')}<div class="skeleton-plot">${[32, 49, 40, 68, 53, 76, 60, 90, 70, 82, 62, 74].map(height => `<span class="skeleton-line" style="height:${height}%"></span>`).join('')}</div></div>`;
+    const chart = `<div class="combo-chart-card skeleton-chart"><header class="combo-chart-heading"><div class="combo-heading-main"><div class="combo-chart-title">${line('96px')}</div><div class="combo-chart-context">${line('140px')}</div><div class="combo-chart-amount">${line('96px', 'skeleton-value')}</div></div><div class="combo-chart-range">${line('118px', 'skeleton-range')}${line('118px', 'skeleton-range')}</div></header><div class="skeleton-plot">${[32, 49, 40, 68, 53, 76, 60, 90, 70, 82, 62, 74].map(height => `<span class="skeleton-line" style="height:${height}%"></span>`).join('')}</div></div>`;
     const table = `<div class="skeleton-surface skeleton-table">${Array.from({ length: 6 }, () => `<div>${line('42%')}${line('65%')}${line('48%')}${line('56%')}</div>`).join('')}</div>`;
     if (page === 'dashboard') return `<div class="page-skeleton" aria-hidden="true"><div class="dashboard-overview"><div class="quota-hero skeleton-surface">${line('28%')}${line('56%', 'skeleton-hero')}<div class="skeleton-pair">${line('70%')}${line('70%')}</div></div><div class="pool-health skeleton-surface">${line('46%')}${line('70%', 'skeleton-hero')}${line('32%')}</div></div><div class="dashboard-secondary">${card.repeat(3)}</div>${chart}</div>`;
-    if (page === 'usage') return `<div class="page-skeleton" aria-hidden="true"><div class="cards multicol usage-summary">${card.repeat(4)}</div>${chart}${table}</div>`;
+    if (page === 'usage') return `<div class="page-skeleton" aria-hidden="true"><div class="cards multicol usage-summary">${card.repeat(4)}</div>${chart}<section class="skeleton-usage-detail"><h2>${line('96px')}</h2><div><div class="section-tabs usage-tabs skeleton-usage-tabs">${line('300px')}</div><div class="usage-panel"><div class="skeleton-table">${Array.from({ length: 2 }, () => `<div>${line('42%')}${line('65%')}${line('48%')}</div>`).join('')}</div></div></section></div>`;
     if (page === 'settings') return `<div class="page-skeleton skeleton-settings" aria-hidden="true"><div class="skeleton-surface">${Array.from({ length: 7 }, () => line('80%')).join('')}</div><div class="skeleton-surface">${Array.from({ length: 5 }, () => `<div class="skeleton-pair">${line('60%')}${line('100%', 'skeleton-control')}</div>`).join('')}</div></div>`;
     return `<div class="page-skeleton" aria-hidden="true"><div class="skeleton-pair skeleton-toolbar">${line('40%', 'skeleton-control')}${line('60%', 'skeleton-control')}</div>${table}</div>`;
   }
@@ -225,5 +281,5 @@ globalThis.Z2AEffects = (() => {
       { duration: 220, delay: index * 24, easing: 'cubic-bezier(.22, 1, .36, 1)' },
     ));
   }
-  return { toast, copyFeedback, tabs, skeleton, reveal };
+  return { toast, copyFeedback, dockHints, tabs, skeleton, reveal };
 })();

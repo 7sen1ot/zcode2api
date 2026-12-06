@@ -276,7 +276,7 @@ function setupTimeField(main, hooks) {
       const target = col.dataset.unit === 'hour' ? hour : minute;
       for (const option of $$('.time-option', col)) {
         const selected = option.dataset.value === target;
-        option.classList.toggle('selected', selected);
+        option.classList.toggle('is-selected', selected);
         option.setAttribute('aria-pressed', String(selected));
         option.tabIndex = selected ? 0 : -1;
       }
@@ -293,7 +293,7 @@ function setupTimeField(main, hooks) {
     trigger.setAttribute('aria-expanded', 'true');
     highlight();
     positionFloatingPanel(pop, field, true);
-    for (const option of $$('.time-option.selected', pop)) {
+    for (const option of $$('.time-option.is-selected', pop)) {
       const col = option.parentElement;
       col.scrollTop = option.offsetTop - (col.clientHeight - option.offsetHeight) / 2;
     }
@@ -329,7 +329,7 @@ function setupTimeField(main, hooks) {
   });
   trigger.addEventListener('keydown', event => {
     if (event.key === 'Escape' && isOpen()) { event.preventDefault(); event.stopPropagation(); close(); }
-    else if (event.key === 'ArrowDown') { event.preventDefault(); if (!isOpen()) open(); $('.time-option.selected', pop)?.focus(); }
+    else if (event.key === 'ArrowDown') { event.preventDefault(); if (!isOpen()) open(); $('.time-option.is-selected', pop)?.focus(); }
   });
   pop.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); trigger.focus(); return; }
@@ -396,8 +396,7 @@ function pageClaims(main) {
     const total = busy ? 0 : jobs().length;
     const refreshButton = $('#claims-refresh', main);
     refreshButton.disabled = busy || loading || scheduleSaving;
-    refreshButton.classList.toggle('loading', loading);
-    refreshButton.setAttribute('aria-busy', String(loading));
+    btnLoading(refreshButton, loading);
     $('#claims-schedule', main).disabled = busy || loading || scheduleSaving || !schedule;
     $('#claims-time', main).disabled = busy || loading || scheduleSaving || !schedule;
     $('#claims-time-trigger', main).disabled = busy || loading || scheduleSaving || !schedule;

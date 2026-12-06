@@ -58,7 +58,7 @@ async function mountSettingsUpdate(main, mirrorChanged) {
     summary.textContent = busy ? '更新中' : sourceMode ? '有新提交' : '可更新';
     check.hidden = !canCheck;
     check.disabled = requesting || busy;
-    check.classList.toggle('loading', requesting && !busy);
+    btnLoading(check, requesting && !busy);
     install.hidden = !available || !info?.supported;
     install.disabled = requesting || busy || !info?.supported || !info?.asset_ready;
     install.title = info?.reason || info?.asset_reason || '';

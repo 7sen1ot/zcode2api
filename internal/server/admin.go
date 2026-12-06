@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -209,7 +210,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		until := shared.NowMS()
 		_, offset := time.UnixMilli(until).In(time.Local).Zone()
-		cacheTrend := a.rowsContext(ctx, "SELECT strftime('%Y-%m-%dT%H:00:00',ts/1000,'unixepoch','localtime') bucket,COUNT(*) reqs,COALESCE(SUM(cache_read),0) cached_tokens,COALESCE(SUM(tokens_in),0) tin,COALESCE(SUM(tokens_out),0) tout FROM usage_log WHERE ts>=? AND ts<=? GROUP BY bucket ORDER BY bucket", until-86400000, until)
+		cacheTrend, breakdown := a.usageChartRows(ctx, until-86400000, until, "%Y-%m-%dT%H:00:00")
 		cache := shared.M{"cached_tokens": float64(0), "input_tokens": float64(0)}
 		for _, value := range cacheTrend {
 			row := shared.Obj(value)
@@ -234,7 +235,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		result := shared.M{
 			"busy_24h":        busy,
 			"cache_24h":       cache,
-			"cache_trend_24h": shared.M{"hours": 24, "time_unit": "hour", "range_start": until - 86400000, "range_end": until, "utc_offset_minutes": offset / 60, "byHour": cacheTrend},
+			"cache_trend_24h": shared.M{"hours": 24, "time_unit": "hour", "range_start": until - 86400000, "range_end": until, "utc_offset_minutes": offset / 60, "byHour": cacheTrend, "breakdown": breakdown},
 			"usage_total":     usage,
 			"usage_period":    shared.Merge(period, shared.M{"hours": hours}),
 		}
@@ -593,6 +594,35 @@ func percentiles(values []float64) shared.M {
 	return shared.M{"p50": values[len(values)/2], "p95": values[min(len(values)-1, int(float64(len(values))*0.95))]}
 }
 
+func (a *App) usageChartRows(ctx context.Context, since, until int64, format string) ([]any, []any) {
+	rows := a.rowsContext(ctx, "SELECT strftime('"+format+"',u.ts/1000,'unixepoch','localtime') bucket,u.model,u.key_id,k.name key_name,COUNT(*) reqs,COALESCE(SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END),0) ok,COALESCE(SUM(u.tokens_in),0) tin,COALESCE(SUM(u.tokens_out),0) tout,COALESCE(SUM(u.cache_read),0) cached_tokens,COALESCE(SUM(u.tokens_reasoning),0) treason,COALESCE(SUM(u.ttft_ms),0) ttft_total,COUNT(u.ttft_ms) ttft_count FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY bucket,u.model,u.key_id ORDER BY bucket,u.model,u.key_id", since, until)
+	byHour, breakdown := []any{}, []any{}
+	var bucket shared.M
+	for _, value := range rows {
+		row := shared.Obj(value)
+		if bucket == nil || bucket["bucket"] != row["bucket"] {
+			bucket = shared.M{"bucket": row["bucket"]}
+			byHour = append(byHour, bucket)
+		}
+		for _, field := range []string{"reqs", "ok", "tin", "tout", "cached_tokens", "treason", "ttft_total", "ttft_count"} {
+			bucket[field] = shared.Num(bucket[field]) + shared.Num(row[field])
+		}
+		if tokens := shared.Num(row["tin"]) + shared.Num(row["tout"]); tokens > 0 {
+			breakdown = append(breakdown, shared.M{"bucket": row["bucket"], "model": row["model"], "key_id": row["key_id"], "key_name": row["key_name"], "tokens": tokens})
+		}
+	}
+	for _, value := range byHour {
+		row := shared.Obj(value)
+		row["avg_ttft"] = nil
+		if count := shared.Num(row["ttft_count"]); count > 0 {
+			row["avg_ttft"] = shared.Num(row["ttft_total"]) / count
+		}
+		delete(row, "ttft_total")
+		delete(row, "ttft_count")
+	}
+	return byHour, breakdown
+}
+
 func (a *App) usageStats(r *http.Request) shared.M {
 	ctx := r.Context()
 	readRows := func(q string, args ...any) []any { return a.rowsContext(ctx, q, args...) }
@@ -608,7 +638,7 @@ func (a *App) usageStats(r *http.Request) shared.M {
 	if hours > 24 {
 		unit, format = "day", "%Y-%m-%d"
 	}
-	byHour := readRows("SELECT strftime('"+format+"',ts/1000,'unixepoch','localtime') bucket,COUNT(*) reqs,COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) ok,COALESCE(SUM(tokens_in),0) tin,COALESCE(SUM(tokens_out),0) tout,COALESCE(SUM(cache_read),0) cached_tokens,COALESCE(SUM(tokens_reasoning),0) treason,AVG(ttft_ms) avg_ttft FROM usage_log WHERE ts>=? AND ts<=? GROUP BY bucket ORDER BY bucket", since, until)
+	byHour, breakdown := a.usageChartRows(ctx, since, until, format)
 	ttfts := []float64{}
 	for _, v := range readRows("SELECT ttft_ms FROM usage_log WHERE ts>=? AND ts<=? AND status='success' AND ttft_ms IS NOT NULL", since, until) {
 		ttfts = append(ttfts, shared.Num(shared.Obj(v)["ttft_ms"]))
@@ -621,6 +651,7 @@ func (a *App) usageStats(r *http.Request) shared.M {
 		"range_end":          until,
 		"utc_offset_minutes": offset / 60,
 		"byHour":             byHour,
+		"breakdown":          breakdown,
 		"byModel":            readRows("SELECT model,COUNT(*) reqs,COALESCE(SUM(tokens_in),0) tin,COALESCE(SUM(tokens_out),0) tout,COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) ok FROM usage_log WHERE ts>=? AND ts<=? GROUP BY model ORDER BY reqs DESC", since, until),
 		"byKey":              readRows("SELECT k.name,u.key_id,COUNT(*) reqs,"+summedUsageTokens+" tokens FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.key_id ORDER BY reqs DESC", since, until),
 		"byAccount":          readRows("SELECT a.label,u.account_id,COUNT(*) reqs,SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END) ok,SUM(CASE WHEN u.status='busy' THEN 1 ELSE 0 END) busy,"+summedUsageTokens+" tokens FROM usage_log u LEFT JOIN accounts a ON a.id=u.account_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.account_id ORDER BY reqs DESC", since, until),

@@ -191,7 +191,8 @@ $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const card = $('.login-card');
   const btn = $('#login-form button[type=submit]');
-  btn.classList.add('loading');
+  if (btn.disabled) return;
+  btn.disabled = true; btnLoading(btn, true);
   try {
     const r = await api('/api/auth/login', { token: '', reauthenticate: false, method: 'POST', body: { password: $('#login-password').value } });
     saveToken(r.token);
@@ -202,7 +203,7 @@ $('#login-form').addEventListener('submit', async (e) => {
     card.classList.remove('shake');
     void card.offsetWidth;
     card.classList.add('shake');
-  } finally { btn.classList.remove('loading'); }
+  } finally { btn.disabled = false; btnLoading(btn, false); }
 });
 $('#pw-toggle').addEventListener('click', () => {
   const input = $('#login-password');
@@ -231,7 +232,14 @@ function setTheme(mode) {
   if (mode === 'system') localStorage.removeItem('z2a_theme');
   else localStorage.setItem('z2a_theme', mode);
   const dark = mode === 'dark' || (mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.classList.toggle('dark', dark);
+  const root = document.documentElement;
+  if (root.classList.contains('dark') !== dark) {
+    root.classList.add('is-theme-changing');
+    root.classList.toggle('dark', dark);
+    // Commit every surface in the new palette before restoring hover transitions.
+    void root.offsetHeight;
+    root.classList.remove('is-theme-changing');
+  }
   themeToggle.setChecked(!dark);
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
@@ -305,16 +313,17 @@ function renderNav() {
       if (entry === '|') return '<span class="dock-sep" aria-hidden="true"></span>';
       const [id, label, symbol] = entry;
       return `<button type="button" class="dock-item" data-page="${id}" aria-label="${label}">
-        <span class="di">${icon(symbol, 16)}</span><span class="tip" aria-hidden="true">${label}</span>
+        <span class="di">${icon(symbol, 16)}</span>
       </button>`;
     }).join('')}</div>`;
   }
   for (const item of $$('.dock-item', nav)) {
     const active = item.dataset.page === currentPage;
-    item.classList.toggle('active', active);
+    item.classList.toggle('is-selected', active);
     if (active) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
   }
+  Z2AEffects.dockHints(nav, positionFloatingPanel);
 }
 
 function isPlainLinkClick(e) {
@@ -423,7 +432,7 @@ function syncSelect(select) { selectControls.get(select)?.sync(); }
 
 // Both menus and hints stay inside the visible viewport, including short
 // windows and the on-screen keyboard. Dimensions come from the shared tokens.
-function positionFloatingPanel(panel, trigger, matchWidth = false) {
+function positionFloatingPanel(panel, trigger, matchWidth = false, { side = 'auto', align = 'start' } = {}) {
   panel.style.width = panel.style.maxHeight = panel.style.maxWidth = '';
   const styles = getComputedStyle(panel), rect = trigger.getBoundingClientRect();
   const edge = parseFloat(styles.getPropertyValue('--popover-edge'));
@@ -439,10 +448,12 @@ function positionFloatingPanel(panel, trigger, matchWidth = false) {
   const preferredHeight = panel.getBoundingClientRect().height;
   const below = Math.max(0, Math.min(availableHeight, top + height - rect.bottom - gap - edge));
   const above = Math.max(0, Math.min(availableHeight, rect.top - top - gap - edge));
-  const up = below < preferredHeight && above > below;
+  const up = side === 'top' || (side === 'auto' && below < preferredHeight && above > below);
+  panel.dataset.side = up ? 'top' : 'bottom';
   panel.style.maxHeight = `${Math.min(preferredHeight, up ? above : below)}px`;
   const size = panel.getBoundingClientRect();
-  panel.style.left = `${Math.max(left + edge, Math.min(rect.left, left + width - size.width - edge))}px`;
+  const preferredLeft = align === 'center' ? rect.left + (rect.width - size.width) / 2 : rect.left;
+  panel.style.left = `${Math.max(left + edge, Math.min(preferredLeft, left + width - size.width - edge))}px`;
   panel.style.top = `${Math.max(top + edge, Math.min(up ? rect.top - size.height - gap : rect.bottom + gap, top + height - size.height - edge))}px`;
 }
 
@@ -662,7 +673,7 @@ function pagehead(title, actionsHtml = '') {
 let hintSequence = 0;
 function infoTip(text, label = '说明') {
   const id = `hint-${++hintSequence}`;
-  return `<span class="info-tip"><button type="button" class="info-trigger" aria-label="${esc(label)}说明" aria-describedby="${id}">${icon('info', 14)}</button><span class="help-tooltip" id="${id}" role="tooltip">${esc(text)}</span></span>`;
+  return `<span class="info-tip"><button type="button" class="info-trigger" aria-label="${esc(label)}说明" aria-describedby="${id}">${icon('info', 14)}</button><span class="tooltip help-tooltip" id="${id}" role="tooltip">${esc(text)}</span></span>`;
 }
 
 let activeHint = null;
@@ -694,7 +705,7 @@ function statcard(label, value, { tone = 'neutral', hint = '', icon: ic = '', ra
   return `<div class="statcard${ratio !== null ? ' statcard-ratio' : ''}">
     <div class="head"><span class="t">${esc(label)}</span>${ic ? `<span class="ico tone-${tone}">${icon(ic, 13)}</span>` : ''}</div>
     <div class="stat-value-row"><div class="stat tone-${tone}">${value}</div>${ratio !== null ? `<svg class="metric-ring" viewBox="0 0 48 48" aria-hidden="true"><circle class="metric-ring-track" cx="24" cy="24" r="19"/><circle class="metric-ring-value${ratio > 0 ? '' : ' is-empty'}" cx="24" cy="24" r="19" pathLength="100" stroke-dasharray="${Math.max(0, Math.min(100, ratio))} 100"/></svg>` : ''}</div>
-    ${hint ? `<div class="d">${esc(hint)}</div>` : ''}
+    ${hint ? `<div class="d" title="${esc(hint)}">${esc(hint)}</div>` : ''}
   </div>`;
 }
 
@@ -747,7 +758,7 @@ async function pageDashboard(main, read) {
   const d = await read('/api/dashboard?' + new URLSearchParams({ hours, view: 'overview' }));
   if (currentPage !== 'dashboard' || hours !== (window._dashboardHours || 'all')) return;
   const usage = d.usage_period || d.usage_total || {};
-  const fp = JSON.stringify([d.summary, d.busy_24h, d.cache_24h, d.cache_trend_24h?.byHour, usage, hours, Math.floor(Date.now() / 60000)]);
+  const fp = JSON.stringify([d.summary, d.busy_24h, d.cache_24h, d.cache_trend_24h?.byHour, d.cache_trend_24h?.breakdown, usage, hours, Math.floor(Date.now() / 60000)]);
   if (main.dataset.fp === fp) return;
   main.dataset.fp = fp;
   const cached = Number(d.cache_24h?.cached_tokens) || 0, cacheInput = Number(d.cache_24h?.input_tokens) || 0;
@@ -832,7 +843,7 @@ async function pageAccounts(main, read) {
   const attention = (statusCounts.needs_relogin || 0) + (statusCounts.unverified || 0);
   const remaining = accounts.reduce((sum, a) => sum + (Number(a.remaining) || 0), 0);
   const pending = accounts.reduce((sum, a) => sum + (Number(a.pending_total) || 0), 0);
-  const pill = (v, label) => `<button type="button" data-st="${v}" aria-pressed="${f.status === v}" class="${f.status === v ? 'active' : ''}">${label}<span class="cnt">${v === 'all' ? accounts.length : v === 'needs_relogin' ? attention : statusCounts[v] || 0}</span></button>`;
+  const pill = (v, label) => `<button type="button" data-st="${v}" aria-pressed="${f.status === v}" class="${f.status === v ? 'is-selected' : ''}">${label}<span class="cnt">${v === 'all' ? accounts.length : v === 'needs_relogin' ? attention : statusCounts[v] || 0}</span></button>`;
   main.innerHTML = `
   ${pagehead('账号管理', `<button class="btn" id="accounts-refresh">${icon('refresh', 14)}刷新</button><button class="btn" id="accounts-import">${icon('import', 14)}导入</button><button class="btn" id="accounts-export" ${accounts.length ? '' : 'disabled'}>${icon('export', 14)}导出</button><button class="btn primary" id="add-btn">${icon('plus', 14)}添加账号</button>`)}
   <section class="overview-strip account-overview" aria-label="账号概览">
@@ -858,7 +869,7 @@ async function pageAccounts(main, read) {
     const b = e.target.closest('button[data-st]');
     if (!b) return;
     f.status = b.dataset.st; f.page = 1;
-    $$('#acc-status button').forEach((x) => { x.classList.toggle('active', x === b); x.setAttribute('aria-pressed', String(x === b)); });
+    $$('#acc-status button').forEach((x) => { x.classList.toggle('is-selected', x === b); x.setAttribute('aria-pressed', String(x === b)); });
     renderAccTable();
     syncRoute();
   });
@@ -894,7 +905,7 @@ async function pageAccounts(main, read) {
 }
 
 function btnLoading(btn, on) {
-  btn.classList.toggle('loading', !!on);
+  btn.classList.toggle('is-loading', !!on);
   if (on) btn.setAttribute('aria-busy', 'true');
   else btn.removeAttribute('aria-busy');
 }
@@ -1323,7 +1334,7 @@ async function pageUsage(main, read) {
     if (!detail.firstElementChild) detail.innerHTML = `<nav class="section-tabs usage-tabs" role="tablist" aria-label="用量明细分类">${Object.entries(categories).map(([id, group]) => `<button type="button" class="tab" role="tab" id="usage-tab-${id}" aria-selected="false" aria-controls="usage-detail-panel" tabindex="-1" data-usage-tab="${id}">${group.label}<span class="cnt">${fmtInt(group.rows.length)}</span></button>`).join('')}</nav><div class="usage-panel"></div>`;
     detail.querySelectorAll('[data-usage-tab]').forEach(button => {
       const selected = button.dataset.usageTab === tab;
-      button.classList.toggle('active', selected);
+      button.classList.toggle('is-selected', selected);
       button.setAttribute('aria-selected', String(selected));
       button.tabIndex = selected ? 0 : -1;
     });
@@ -1587,7 +1598,7 @@ async function pageKeys(main, read) {
       <td style="font-size:var(--font-size-micro)">${k.model_whitelist.length ? k.model_whitelist.map((m) => `<span class="badge sm">${esc(m)}</span>`).join(' ') : '全部模型'}${k.ip_whitelist.length ? '<br>IP: ' + esc(k.ip_whitelist.join(',')) : ''}</td>
       <td>${k.enabled ? '<span class="ok-text">● 启用</span>' : '<span class="muted">禁用</span>'}</td>
       <td class="align-right"><div class="cell-inline cell-actions key-actions"><button type="button" class="btn" data-key-action="copy" data-id="${esc(k.id)}">复制密钥</button><button type="button" class="btn" data-key-action="edit" data-id="${esc(k.id)}">编辑</button><button type="button" class="btn danger" data-key-action="delete" data-id="${esc(k.id)}">删除</button></div></td></tr>`).join('')}
-  </table></div>` : '<p class="muted">还没有密钥。</p>';
+  </table></div>` : '<div class="empty">还没有密钥。</div>';
   $('#key-table').addEventListener('click', async (e) => {
     const button = e.target.closest('button[data-key-action]');
     if (!button || button.disabled) return;
@@ -1786,7 +1797,7 @@ async function pageGroups(main, read) {
       <td class="mono align-right">${fmtInt(g.active_account_count)} / ${fmtInt(g.account_count)}</td>
       <td class="align-right"><div class="cell-inline cell-actions"><button type="button" class="btn" data-group-action="accounts" data-id="${esc(g.id)}">管理账号</button><button type="button" class="btn" data-group-action="edit" data-id="${esc(g.id)}">编辑</button><button type="button" class="btn danger" data-group-action="delete" data-id="${esc(g.id)}">删除</button></div></td></tr>`).join('')}
     </tbody></table></div>`
-    : '<p class="muted">暂无分组。</p>'}</section>`;
+    : '<div class="empty">暂无分组。</div>'}</section>`;
   $('#add-group').addEventListener('click', () => openGroupForm());
   $('#refresh-groups').addEventListener('click', event => buttonAction(event.currentTarget, () => render({ swap: true })));
   $('#group-list').addEventListener('click', async (e) => {

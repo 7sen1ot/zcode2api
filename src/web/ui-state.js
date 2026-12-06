@@ -55,7 +55,7 @@ globalThis.Z2AUI = (() => {
     return [...candidates].sort((a, b) => a - b).map(page => {
       const gap = page - previous > 1 ? '<span aria-hidden="true">…</span>' : '';
       previous = page;
-      const active = page === current ? ' class="cur" aria-current="page"' : '';
+      const active = page === current ? ' class="is-selected" aria-current="page"' : '';
       return `${gap}<button type="button" ${attribute}="${page}" aria-label="第 ${page} 页"${active}>${page}</button>`;
     }).join('');
   }
