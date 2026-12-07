@@ -251,7 +251,7 @@ function routeValues() {
     hours: window._dashboardHours && window._dashboardHours !== 'all' ? window._dashboardHours : '',
   };
   if (currentPage === 'accounts') { const f = window._accFilter || {}; return { q: f.q, status: f.status === 'all' ? '' : f.status, sort: f.sort === 'default' ? '' : f.sort, page: f.page > 1 ? f.page : '', size: f.size && f.size !== 25 ? f.size : '' }; }
-  if (currentPage === 'usage') { const f = window._usageDetail || {}; return { hours: window._usageHours || 24, tab: f.tab || 'model', page: f.pages?.[f.tab] || 1 }; }
+  if (currentPage === 'usage') { const f = window._usageDetail || {}, sort = f.sorts?.[f.tab]; return { hours: window._usageHours || 24, tab: f.tab || 'model', page: f.pages?.[f.tab] || 1, sort: sort?.column, order: sort?.direction }; }
   if (currentPage === 'logs') return Z2ALogs.routeValues();
   if (currentPage === 'settings') return { section: settingsSection };
   return {};
@@ -272,7 +272,7 @@ function restoreRoute(route) {
     window._dashboardHours = valid(q.hours, ['all', '24', '168', '720'], 'all');
   }
   if (currentPage === 'accounts') window._accFilter = { q: (q.q || '').slice(0, 200), status: valid(q.status, ['active', 'needs_relogin', 'cooldown', 'expired'], 'all'), sort: valid(q.sort, ['remaining', 'expiring'], 'default'), page, size: Number(valid(q.size, ['25', '50', '100'], '25')) };
-  if (currentPage === 'usage') { window._usageHours = Number(valid(q.hours, ['24', '168', '720'], '24')); const tab = valid(q.tab, ['model', 'key', 'account', 'status'], 'model'); window._usageDetail = { tab, pages: { [tab]: page } }; }
+  if (currentPage === 'usage') { window._usageHours = Number(valid(q.hours, ['24', '168', '720'], '24')); const tab = valid(q.tab, ['model', 'key', 'account', 'status'], 'model'); window._usageDetail = { tab, pages: { [tab]: page }, sorts: { [tab]: { column: /^[0-4]$/.test(q.sort) ? Number(q.sort) : 1, direction: valid(q.order, ['asc', 'desc'], 'desc') } } }; }
   if (currentPage === 'logs') Z2ALogs.restoreRoute(q);
 }
 async function mayLeaveSettings() {
@@ -371,7 +371,7 @@ async function renderPage(opts, { page, token, controller: { signal } }) {
   // shrinking in that interval, which would clamp the browser's scroll offset.
   if (preserveHeight) main.style.minHeight = `${main.getBoundingClientRect().height}px`;
   if (openSelection && main.contains(openSelection.wrapper)) openSelection.close();
-  if (activeHint && main.contains(activeHint)) closeHint();
+    if (activeHint && (main.contains(activeHint) || main.contains(activeHintTrigger))) closeHint();
   main.querySelector('.page-error')?.remove();
   const previous = main.dataset.page === page ? [...main.childNodes] : [];
   if (!previous.length) {
@@ -392,8 +392,9 @@ async function renderPage(opts, { page, token, controller: { signal } }) {
     else if (page === 'logs') await pageLogs(main, read, opts);
     if (signal.aborted || page !== currentPage) return;
     enhanceSelects(main);
+    enhanceActionHints(main);
     enhanceTables(main);
-    main.querySelectorAll('.section-tabs').forEach(Z2AEffects.tabs);
+    main.querySelectorAll('.section-tabs, .status-pills').forEach(Z2AEffects.tabs);
     if (!previous.length) Z2AEffects.reveal(main);
     main.dataset.page = page;
     if (page === currentPage) syncRoute();
@@ -432,7 +433,7 @@ function syncSelect(select) { selectControls.get(select)?.sync(); }
 
 // Both menus and hints stay inside the visible viewport, including short
 // windows and the on-screen keyboard. Dimensions come from the shared tokens.
-function positionFloatingPanel(panel, trigger, matchWidth = false, { side = 'auto', align = 'start' } = {}) {
+function positionFloatingPanel(panel, trigger, matchWidth = false, { side = 'auto', align = 'start', minWidth = 0 } = {}) {
   panel.style.width = panel.style.maxHeight = panel.style.maxWidth = '';
   const styles = getComputedStyle(panel), rect = trigger.getBoundingClientRect();
   const edge = parseFloat(styles.getPropertyValue('--popover-edge'));
@@ -442,7 +443,7 @@ function positionFloatingPanel(panel, trigger, matchWidth = false, { side = 'aut
   const width = viewport?.width || innerWidth, height = viewport?.height || innerHeight;
   const availableWidth = Math.max(0, width - edge * 2);
   const availableHeight = Math.max(0, height - edge * 2);
-  const preferredWidth = matchWidth ? rect.width : panel.getBoundingClientRect().width;
+  const preferredWidth = matchWidth ? rect.width : Math.max(minWidth, panel.getBoundingClientRect().width);
   panel.style.maxWidth = `${availableWidth}px`;
   panel.style.width = `${Math.min(availableWidth, preferredWidth)}px`;
   const preferredHeight = panel.getBoundingClientRect().height;
@@ -457,146 +458,6 @@ function positionFloatingPanel(panel, trigger, matchWidth = false, { side = 'aut
   panel.style.top = `${Math.max(top + edge, Math.min(up ? rect.top - size.height - gap : rect.bottom + gap, top + height - size.height - edge))}px`;
 }
 
-function enhanceSelects(root) {
-  root.querySelectorAll('select:not([multiple])').forEach((select) => {
-    if (selectControls.has(select)) { syncSelect(select); return; }
-    // A help button can precede the select inside an implicit label, making
-    // select.labels empty. Retain that visible label when enhancing it.
-    const labels = [...new Set([...select.labels, select.closest('label')].filter(Boolean))];
-    const labelContent = labels[0]?.cloneNode(true);
-    labelContent?.querySelectorAll('select, input, button, small, .info-tip').forEach(node => node.remove());
-    const label = select.getAttribute('aria-label') || labelContent?.textContent.trim() || '选择选项';
-    const wrapper = document.createElement('span');
-    wrapper.className = `select-control${select.classList.contains('round') ? ' control-comfortable' : ''}`;
-    const trigger = document.createElement('button');
-    trigger.type = 'button';
-    trigger.className = 'select-trigger control-trigger';
-    trigger.setAttribute('role', 'combobox');
-    trigger.setAttribute('aria-label', label);
-    trigger.setAttribute('aria-haspopup', 'listbox');
-    trigger.setAttribute('aria-expanded', 'false');
-    const list = document.createElement('div');
-    list.className = 'select-list';
-    list.id = `select-list-${++selectId}`;
-    trigger.id = `${list.id}-trigger`;
-    trigger.innerHTML = '<span class="select-value"></span>';
-    const value = $('.select-value', trigger);
-    labels.forEach(label => { label.htmlFor = trigger.id; });
-    list.setAttribute('role', 'listbox');
-    list.setAttribute('aria-label', label);
-    list.hidden = true;
-    if (typeof list.showPopover === 'function') list.setAttribute('popover', 'manual');
-    trigger.setAttribute('aria-controls', list.id);
-    select.before(wrapper);
-    wrapper.append(select, trigger, list);
-    select.classList.add('select-native');
-    select.tabIndex = -1;
-    select.setAttribute('aria-hidden', 'true');
-    let active = select.selectedIndex;
-    let typeahead = '', typedAt = 0;
-    const isDisabled = option => option.disabled || option.parentElement.matches('optgroup:disabled');
-    const enabled = () => [...select.options].map((o, i) => isDisabled(o) ? -1 : i).filter((i) => i >= 0);
-    const scrollActiveOption = () => {
-      const item = list.children[active];
-      if (!item) return;
-      if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop;
-      else if (item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight) {
-        list.scrollTop = item.offsetTop + item.offsetHeight - list.clientHeight;
-      }
-    };
-    const sync = () => {
-      trigger.disabled = select.matches(':disabled');
-      value.textContent = select.selectedOptions[0]?.textContent || '请选择';
-      for (const name of ['aria-labelledby', 'aria-describedby', 'aria-invalid']) {
-        if (select.hasAttribute(name)) trigger.setAttribute(name, select.getAttribute(name));
-        else trigger.removeAttribute(name);
-      }
-      trigger.setAttribute('aria-required', String(select.required));
-      if (trigger.disabled) close();
-      else if (!list.hidden) { active = select.selectedIndex; paint(); }
-    };
-    const paint = () => {
-      list.replaceChildren();
-      [...select.options].forEach((option, index) => {
-        const item = document.createElement('div');
-        item.id = `${list.id}-option-${index}`;
-        item.className = 'select-option';
-        item.setAttribute('role', 'option');
-        item.setAttribute('aria-selected', String(index === select.selectedIndex));
-        if (isDisabled(option)) item.setAttribute('aria-disabled', 'true');
-        if (index === active) item.classList.add('is-active');
-        const text = document.createElement('span');
-        text.textContent = option.textContent;
-        item.appendChild(text);
-        if (index === select.selectedIndex) item.insertAdjacentHTML('beforeend', '<span class="select-check" aria-hidden="true">✓</span>');
-        item.addEventListener('pointerdown', (e) => e.preventDefault());
-        item.addEventListener('click', e => { e.preventDefault(); if (!isDisabled(option)) choose(index); });
-        list.appendChild(item);
-      });
-      if (active >= 0) {
-        trigger.setAttribute('aria-activedescendant', `${list.id}-option-${active}`);
-        scrollActiveOption();
-      }
-    };
-    const close = () => {
-      if (list.hasAttribute('popover') && list.matches(':popover-open')) list.hidePopover();
-      list.hidden = true;
-      if (list.parentElement !== wrapper) wrapper.appendChild(list);
-      trigger.setAttribute('aria-expanded', 'false');
-      trigger.removeAttribute('aria-activedescendant');
-      if (openSelection?.trigger === trigger) openSelection = null;
-    };
-    const open = () => {
-      if (select.matches(':disabled') || !enabled().length) return;
-      openSelection?.close();
-      closeHint();
-      active = enabled().includes(select.selectedIndex) ? select.selectedIndex : enabled()[0];
-      list.hidden = false;
-      if (list.hasAttribute('popover')) list.showPopover();
-      else {
-        const styles = getComputedStyle(wrapper);
-        for (const name of ['--control-height', '--control-font-size', '--control-padding']) list.style.setProperty(name, styles.getPropertyValue(name));
-        document.body.appendChild(list);
-      }
-      trigger.setAttribute('aria-expanded', 'true');
-      openSelection = { trigger, wrapper, list, close };
-      paint();
-      positionFloatingPanel(list, trigger, true);
-      scrollActiveOption();
-    };
-    const choose = (index) => {
-      if (!enabled().includes(index) || select.matches(':disabled')) return;
-      const changed = select.selectedIndex !== index;
-      select.selectedIndex = index;
-      sync(); close(); trigger.focus();
-      if (changed) { select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); }
-    };
-    trigger.addEventListener('click', () => list.hidden ? open() : close());
-    trigger.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !list.hidden) { e.preventDefault(); e.stopPropagation(); close(); return; }
-      if (e.key === 'Tab') { close(); return; }
-      if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
-        e.preventDefault();
-        if (list.hidden) { open(); return; }
-        const indices = enabled(), current = indices.indexOf(active);
-        active = e.key === 'Home' ? indices[0] : e.key === 'End' ? indices.at(-1) : indices[Math.max(0, Math.min(indices.length - 1, current + (e.key === 'ArrowDown' ? 1 : -1)))];
-        paint(); return;
-      }
-      if ((e.key === 'Enter' || e.key === ' ') && !list.hidden) { e.preventDefault(); choose(active); return; }
-      if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
-        e.preventDefault();
-        if (list.hidden) open();
-        typeahead = performance.now() - typedAt > 700 ? e.key : typeahead + e.key;
-        typedAt = performance.now();
-        const match = enabled().find((i) => select.options[i].textContent.trim().toLocaleLowerCase().startsWith(typeahead.toLocaleLowerCase()));
-        if (match !== undefined) { active = match; paint(); }
-      }
-    });
-    select.addEventListener('change', sync);
-    selectControls.set(select, { sync });
-    sync();
-  });
-}
 document.addEventListener('pointerdown', (e) => { if (openSelection && !openSelection.wrapper.contains(e.target) && !openSelection.list.contains(e.target)) openSelection.close(); });
 document.addEventListener('scroll', (e) => { if (openSelection && !openSelection.list.contains(e.target)) openSelection.close(); }, true);
 document.addEventListener('focusin', e => { if (openSelection && !openSelection.wrapper.contains(e.target) && !openSelection.list.contains(e.target)) openSelection.close(); });
@@ -615,6 +476,7 @@ function modal(title, contentEl, onClose, options = {}) {
     closing = true;
     onClose?.();
     if (openSelection && box.contains(openSelection.wrapper)) openSelection.close();
+    if (activeHintTrigger && box.contains(activeHintTrigger)) closeHint();
     document.removeEventListener('keydown', onKey);
     bg.classList.add('closing');
     const finish = () => {
@@ -650,6 +512,7 @@ function modal(title, contentEl, onClose, options = {}) {
     heading.replaceWith(label);
   });
   enhanceSelects(contentEl);
+  enhanceActionHints(contentEl);
   (contentEl.querySelector('input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), button:not(:disabled):not(.info-trigger)') || box).focus();
   return { close };
 }
@@ -676,30 +539,73 @@ function infoTip(text, label = '说明') {
   return `<span class="info-tip"><button type="button" class="info-trigger" aria-label="${esc(label)}说明" aria-describedby="${id}">${icon('info', 14)}</button><span class="tooltip help-tooltip" id="${id}" role="tooltip">${esc(text)}</span></span>`;
 }
 
-let activeHint = null;
+let activeHint = null, activeHintTrigger = null, actionHint = null;
+function setActionHint(button, text) {
+  const next = String(text || ''), previous = button.dataset.tooltip;
+  button.removeAttribute('title');
+  if (next) button.dataset.tooltip = next;
+  else delete button.dataset.tooltip;
+  if (activeHintTrigger === button && previous !== next) {
+    if (!next) closeHint();
+    else { activeHint.textContent = next; positionFloatingPanel(activeHint, button); }
+  }
+}
+function enhanceActionHints(root) {
+  root.querySelectorAll('button[title], a.btn[title]').forEach(button => setActionHint(button, button.getAttribute('title')));
+}
 function closeHint() {
-  if (activeHint?.matches(':popover-open')) activeHint.hidePopover();
-  activeHint = null;
+  if (activeHint?.hasAttribute('popover') && activeHint.matches(':popover-open')) activeHint.hidePopover();
+  if (activeHint === actionHint && actionHint) {
+    actionHint.hidden = true; actionHint.style.display = '';
+    const ids = (activeHintTrigger?.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== actionHint.id);
+    if (ids.length) activeHintTrigger?.setAttribute('aria-describedby', ids.join(' '));
+    else activeHintTrigger?.removeAttribute('aria-describedby');
+  }
+  activeHint = activeHintTrigger = null;
 }
 function showHint(trigger) {
-  const tip = trigger.parentElement.querySelector('.help-tooltip');
-  if (!tip || typeof tip.showPopover !== 'function' || activeHint === tip) return;
+  const inline = trigger.matches('.info-trigger');
+  if (!inline && !trigger.dataset.tooltip) return;
+  if (!inline && !actionHint) {
+    actionHint = h(`<span class="tooltip help-tooltip action-tooltip" id="hint-${++hintSequence}" role="tooltip" hidden></span>`);
+    document.body.append(actionHint);
+  }
+  const tip = inline ? trigger.parentElement.querySelector('.help-tooltip') : actionHint;
+  if (!tip || (activeHint === tip && activeHintTrigger === trigger)) return;
+  if (inline && typeof tip.showPopover !== 'function') return;
   closeHint();
-  tip.setAttribute('popover', 'manual');
-  tip.showPopover();
-  activeHint = tip;
+  if (!inline) {
+    tip.textContent = trigger.dataset.tooltip; tip.hidden = false;
+    const ids = new Set((trigger.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
+    ids.add(tip.id); trigger.setAttribute('aria-describedby', [...ids].join(' '));
+  }
+  tip.style.animationDelay = trigger.matches(':focus-visible') ? '0s' : '';
+  if (typeof tip.showPopover === 'function') { tip.setAttribute('popover', 'manual'); tip.showPopover(); }
+  else { tip.style.display = 'block'; tip.style.position = 'fixed'; }
+  activeHint = tip; activeHintTrigger = trigger;
   positionFloatingPanel(tip, trigger);
 }
-document.addEventListener('pointerover', e => { const trigger = e.target.closest('.info-trigger'); if (trigger) showHint(trigger); });
-document.addEventListener('focusin', e => { if (e.target.matches('.info-trigger')) showHint(e.target); });
+const hintSelector = '.info-trigger, [data-tooltip]';
+document.addEventListener('pointerover', e => { const trigger = e.target.closest(hintSelector); if (trigger && !trigger.contains(e.relatedTarget)) showHint(trigger); });
+document.addEventListener('focusin', e => { if (e.target.matches(hintSelector)) showHint(e.target); });
 document.addEventListener('pointerout', e => {
-  const wrapper = e.target.closest('.info-tip');
-  if (wrapper && !wrapper.contains(e.relatedTarget) && !wrapper.contains(document.activeElement)) closeHint();
+  const trigger = e.target.closest(hintSelector);
+  if (trigger && trigger === activeHintTrigger && !trigger.contains(e.relatedTarget) && !activeHint?.contains(e.relatedTarget) && !trigger.matches(':focus-visible') && !(trigger.matches('.info-trigger') && trigger === document.activeElement)) closeHint();
 });
-document.addEventListener('focusout', e => { if (e.target.matches('.info-trigger') && !e.target.parentElement.contains(e.relatedTarget)) closeHint(); });
+document.addEventListener('focusout', e => { if (e.target === activeHintTrigger && !activeHint?.contains(e.relatedTarget)) closeHint(); });
 document.addEventListener('scroll', e => { if (activeHint && !activeHint.contains(e.target)) closeHint(); }, true);
-document.addEventListener('pointerdown', e => { if (!e.target.closest('.info-tip')) closeHint(); });
+document.addEventListener('pointerdown', e => { if (!e.target.closest(hintSelector) && !activeHint?.contains(e.target)) closeHint(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && activeHint) { closeHint(); e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+
+function quotaMeter(used, limit, display = fmtInt(used)) {
+  const text = display === null ? '' : `<span class="quota-meter-value">${esc(display)}</span>`;
+  if (limit === null || limit === undefined || !Number.isFinite(Number(limit)) || Number(limit) < 0 || !Number.isFinite(Number(used))) return text;
+  const capacity = Number(limit), consumed = Math.max(0, Number(used));
+  const fraction = capacity > 0 ? Math.min(1, consumed / capacity) : 1;
+  const label = `已用 ${fmtInt(consumed)} / ${fmtInt(capacity)} Token${capacity > 0 ? `（${(consumed / capacity * 100).toFixed(1)}%）` : '，额度为 0'}`;
+  const meter = capacity > 0 ? `role="meter" aria-valuemin="0" aria-valuemax="${capacity}" aria-valuenow="${Math.min(capacity, consumed)}" aria-valuetext="${esc(label)}"` : 'role="img"';
+  return `<span class="quota-meter${fraction >= 1 ? ' is-exhausted' : fraction >= .8 ? ' is-warning' : ''}">${text}<span class="quota-meter-track" ${meter} aria-label="${esc(label)}" data-tooltip="${esc(label)}"><span style="width:${fraction * 100}%"></span></span></span>`;
+}
 
 function statcard(label, value, { tone = 'neutral', hint = '', icon: ic = '', ratio = null } = {}) {
   return `<div class="statcard${ratio !== null ? ' statcard-ratio' : ''}">
@@ -750,7 +656,7 @@ function accountNameMarkup(a, action = 'detail') {
   const name = a.platform_name || '未获取官方名称';
   const officialID = a.customer_id == null || a.customer_id === '' ? '未获取官方 ID' : String(a.customer_id);
   const family = loginProviderLabel(a.login_provider || a.family);
-  return `<button type="button" class="account-name-button" data-act="${action}" data-id="${esc(a.id)}" title="${esc(name)} · ${esc(officialID)}">${avatarMarkup(a.platform_name, a.id)}<span class="account-identity"><span class="account-row-name">${esc(name)}</span><span class="account-row-id">${esc(officialID)}</span></span><span class="account-row-family">${family}</span></button>`;
+  return `<button type="button" class="account-name-button" data-act="${action}" data-id="${esc(a.id)}" data-tooltip="${esc(name)} · ${esc(officialID)}">${avatarMarkup(a.platform_name, a.id)}<span class="account-identity"><span class="account-row-name">${esc(name)}</span><span class="account-row-id">${esc(officialID)}</span></span><span class="account-row-family">${family}</span></button>`;
 }
 
 async function pageDashboard(main, read) {
@@ -822,6 +728,7 @@ function accountQuotaMarkup(account) {
   const buckets = account.quota_buckets || [], pendingBuckets = account.pending_buckets || [];
   const live = buckets.map(bucket => `<div class="quota-entry">
     <div class="quota-entry-top"><span>${esc(bucket.name)}</span><strong title="${esc(fmtInt(bucket.remaining))} Token">${fmtQuota(bucket.remaining)}</strong></div>
+    ${quotaMeter(bucket.remaining == null || bucket.total == null ? NaN : Number(bucket.total) - Number(bucket.remaining), bucket.total, null)}
     <div class="quota-entry-meta"><span>总额 ${fmtQuota(bucket.total)}</span><span title="${esc(fmtTime(bucket.expires_at))}">${bucket.expires_at ? esc(fmtCompactTime(bucket.expires_at)) + ' 到期' : '到期时间未知'}</span></div>
   </div>`).join('');
   const pending = pendingBuckets.map(bucket => `<div class="quota-entry quota-entry-pending">
@@ -870,6 +777,7 @@ async function pageAccounts(main, read) {
     if (!b) return;
     f.status = b.dataset.st; f.page = 1;
     $$('#acc-status button').forEach((x) => { x.classList.toggle('is-selected', x === b); x.setAttribute('aria-pressed', String(x === b)); });
+    Z2AEffects.tabs($('#acc-status'));
     renderAccTable();
     syncRoute();
   });
@@ -900,6 +808,7 @@ async function pageAccounts(main, read) {
           <button class="ibtn account-delete" data-act="del" data-id="${esc(a.id)}" aria-label="删除账号" title="删除账号">${icon('trash', 14)}</button>
         </div></td></tr>`).join('')}</tbody></table></div>${accountPagerMarkup(page, [25, 50, 100])}`;
     enhanceSelects(tbl);
+    enhanceActionHints(tbl);
     tbl.onclick = onAccountAction;
   }
 }
@@ -1305,12 +1214,13 @@ async function pageUsage(main, read) {
     output += Number(row.tout) || 0;
   }
   const categories = {
-    model: { label: '模型', columns: ['模型', '请求数', 'Token 用量'], rows: (s.byModel || []).map((r) => `<tr><td>${esc(r.model || '未知')}</td><td>${fmtInt(r.reqs)}</td><td class="mono">${fmtInt((r.tin || 0) + (r.tout || 0))}</td></tr>`) },
-    key: { label: '密钥', columns: ['密钥', '请求数', 'Token 用量'], rows: (s.byKey || []).map((r) => `<tr><td>${esc(r.name || r.key_id || '匿名')}</td><td>${fmtInt(r.reqs)}</td><td class="mono">${fmtInt(r.tokens || 0)}</td></tr>`) },
-    account: { label: '账号', columns: ['账号', '请求数', '成功', '忙碌', 'Token 用量'], rows: (s.byAccount || []).map((r) => `<tr><td>${esc(r.label || r.account_id || '未分配')}</td><td>${fmtInt(r.reqs)}</td><td>${fmtInt(r.ok || 0)}</td><td>${fmtInt(r.busy || 0)}</td><td class="mono">${fmtInt(r.tokens || 0)}</td></tr>`) },
-    status: { label: '状态', columns: ['状态', '次数'], rows: (s.byStatus || []).map((r) => `<tr><td>${esc(({ success: '成功', busy: '忙碌', error: '失败' })[r.status] || r.status || '未知')}</td><td>${fmtInt(r.n)}</td></tr>`) },
+    model: { label: '模型', columns: ['模型', '请求数', 'Token 用量'], rows: (s.byModel || []).map(r => [r.model || '未知', Number(r.reqs) || 0, (Number(r.tin) || 0) + (Number(r.tout) || 0)]) },
+    key: { label: '密钥', columns: ['密钥', '请求数', 'Token 用量'], rows: (s.byKey || []).map(r => [r.name || r.key_id || '匿名', Number(r.reqs) || 0, Number(r.tokens) || 0]) },
+    account: { label: '账号', columns: ['账号', '请求数', '成功', '忙碌', 'Token 用量'], rows: (s.byAccount || []).map(r => [r.label || r.account_id || '未分配', Number(r.reqs) || 0, Number(r.ok) || 0, Number(r.busy) || 0, Number(r.tokens) || 0]) },
+    status: { label: '状态', columns: ['状态', '次数'], rows: (s.byStatus || []).map(r => [({ success: '成功', busy: '忙碌', error: '失败' })[r.status] || r.status || '未知', Number(r.n) || 0]) },
   };
   const detailState = window._usageDetail || (window._usageDetail = { tab: 'model', pages: {} });
+  detailState.sorts ||= {};
   if (!categories[detailState.tab]) detailState.tab = 'model';
   main.innerHTML = `
   ${pagehead('用量统计',
@@ -1328,7 +1238,9 @@ async function pageUsage(main, read) {
   const renderDetail = (focusTab = false) => {
     const { tab, pages } = detailState;
     const current = categories[tab];
-    const pagination = UI.paginate(current.rows, pages[tab], 10);
+    const sort = detailState.sorts[tab] ||= { column: 1, direction: 'desc' };
+    if (sort.column >= current.columns.length) sort.column = 1;
+    const pagination = UI.paginate(UI.sortRows(current.rows, sort.column, sort.direction), pages[tab], 10);
     const { total, page, pages: pageCount, items: rows } = pagination;
     pages[tab] = page;
     if (!detail.firstElementChild) detail.innerHTML = `<nav class="section-tabs usage-tabs" role="tablist" aria-label="用量明细分类">${Object.entries(categories).map(([id, group]) => `<button type="button" class="tab" role="tab" id="usage-tab-${id}" aria-selected="false" aria-controls="usage-detail-panel" tabindex="-1" data-usage-tab="${id}">${group.label}<span class="cnt">${fmtInt(group.rows.length)}</span></button>`).join('')}</nav><div class="usage-panel"></div>`;
@@ -1339,7 +1251,7 @@ async function pageUsage(main, read) {
       button.tabIndex = selected ? 0 : -1;
     });
     detail.querySelector('.usage-panel').outerHTML = `<div class="usage-panel" role="tabpanel" id="usage-detail-panel" aria-labelledby="usage-tab-${tab}">
-        ${rows.length ? `<div class="tablecard"><table class="table-metrics"><thead><tr>${current.columns.map((col) => `<th>${col}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>` : '<p class="usage-empty">所选分类暂无数据</p>'}
+        ${rows.length ? `<div class="tablecard"><table class="table-metrics"><thead><tr>${current.columns.map((col, index) => `<th scope="col" aria-sort="${sort.column === index ? sort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}"><button type="button" class="table-sort" data-usage-sort="${index}" data-direction="${sort.column === index ? sort.direction : ''}">${esc(col)}<span aria-hidden="true"></span></button></th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map((cell, index) => `<td${index === row.length - 1 && tab !== 'status' ? ' class="mono"' : ''}>${index ? fmtInt(cell) : esc(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p class="usage-empty">所选分类暂无数据</p>'}
         ${pageCount > 1 ? `<nav class="pager usage-pager" aria-label="用量明细分页"><button type="button" data-usage-page="prev" aria-label="上一页" ${page === 1 ? 'disabled' : ''}>‹</button>${UI.pageNumberButtons(page, pageCount, 'data-usage-page')}<button type="button" data-usage-page="next" aria-label="下一页" ${page === pageCount ? 'disabled' : ''}>›</button><span class="pinfo">共 ${fmtInt(total)} 条</span></nav>` : ''}
       </div>`;
     enhanceTables(detail);
@@ -1349,6 +1261,14 @@ async function pageUsage(main, read) {
     if (focusTab) detail.querySelector(`[data-usage-tab="${tab}"]`)?.focus();
   };
   detail.addEventListener('click', (e) => {
+    const heading = e.target.closest('[data-usage-sort]');
+    if (heading) {
+      const column = Number(heading.dataset.usageSort), previous = detailState.sorts[detailState.tab];
+      detailState.sorts[detailState.tab] = { column, direction: previous?.column === column ? previous.direction === 'asc' ? 'desc' : 'asc' : column === 0 ? 'asc' : 'desc' };
+      detailState.pages[detailState.tab] = 1; renderDetail();
+      detail.querySelector(`[data-usage-sort="${column}"]`)?.focus({ preventScroll: true });
+      return;
+    }
     const tab = e.target.closest('[data-usage-tab]');
     if (tab && tab.dataset.usageTab !== detailState.tab) { detailState.tab = tab.dataset.usageTab; renderDetail(true); return; }
     const button = e.target.closest('[data-usage-page]');
@@ -1592,7 +1512,7 @@ async function pageKeys(main, read) {
       <td><b style="font-size:var(--font-size-dense)">${esc(k.name)}</b><br><span class="muted" style="font-size:var(--font-size-micro)">${fmtTime(k.created_at)}</span></td>
       <td class="mono">…${esc(k.key_tail)}</td>
       <td class="mono align-right">${k.quota_limit === null ? '不限' : fmtInt(k.quota_limit)}</td>
-      <td class="mono align-right">${fmtInt(k.used_units)}</td>
+      <td class="mono align-right">${quotaMeter(k.used_units, k.quota_limit)}</td>
       <td style="font-size:var(--font-size-caption)">${esc(k.group_order ? groupChainLabel(k.group_order, groupsById) : '默认链')}</td>
       <td>${k.default_level ? `<span class="badge">${esc(({ low: '低', high: '高', max: '最高' })[k.default_level] || k.default_level)}</span>` : '<span class="muted">跟随全局</span>'}</td>
       <td style="font-size:var(--font-size-micro)">${k.model_whitelist.length ? k.model_whitelist.map((m) => `<span class="badge sm">${esc(m)}</span>`).join(' ') : '全部模型'}${k.ip_whitelist.length ? '<br>IP: ' + esc(k.ip_whitelist.join(',')) : ''}</td>

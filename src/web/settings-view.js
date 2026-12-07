@@ -292,7 +292,7 @@ async function pageSettings(main, read) {
     status.textContent = settingsSaving ? '正在保存…' : settingsDirty ? '有未保存修改 · 普通参数草稿已保留' : savedAt || '所有设置已保存';
     try { if (settingsDirty) { const draft = values(); delete draft['s-proxy-urls']; delete draft['s-proxy-subscription']; sessionStorage.setItem(draftKey, JSON.stringify(draft)); } else sessionStorage.removeItem(draftKey); }
     catch { if (settingsDirty) status.textContent = '有未保存修改 · 浏览器暂时无法保存草稿，请及时保存'; }
-    save.title = status.textContent;
+    setActionHint(save, status.textContent);
   };
   try {
     const draft = JSON.parse(sessionStorage.getItem(draftKey) || 'null');

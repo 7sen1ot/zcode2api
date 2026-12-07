@@ -6,13 +6,30 @@ globalThis.Z2AEffects = (() => {
   const docks = new WeakSet();
   const toastConfig = { width: 288, gap: 8, maxVisible: 3, duration: 220, exitDuration: 160, lifetime: 4000, errorLifetime: 6500 };
   const exitingNotices = new Set();
-  let region, stack, announcements, toastEasing, notices = [], announcementFrame = 0;
-  let hovered = false, paused = false;
+  let region, stack, announcements, toastEasing, noticeObserver, notices = [], announcementFrame = 0;
+  let hovered = false, paused = false, touchExpanded = false;
+
+  function layoutNotices() {
+    if (!region) return;
+    const visible = notices.filter(notice => notice.slot);
+    const tucked = visible.length > 1 && !paused && visible.every(notice => notice.type !== 'err');
+    region.classList.toggle('is-stacked', tucked);
+    visible.forEach((notice, index) => {
+      const peek = tucked && index < visible.length - 1;
+      notice.slot.classList.toggle('is-peek', peek);
+      notice.slot.style.setProperty('--toast-depth', visible.length - index - 1);
+      notice.slot.style.zIndex = index + 1;
+      notice.element.inert = peek;
+      if (peek) notice.slot.setAttribute('aria-hidden', 'true');
+      else notice.slot.removeAttribute('aria-hidden');
+    });
+  }
 
   function updateNoticePause() {
-    const nextPaused = hovered || stack.contains(document.activeElement);
+    const nextPaused = hovered || touchExpanded || stack.contains(document.activeElement);
     if (nextPaused === paused) return;
     paused = nextPaused;
+    layoutNotices();
     const now = performance.now();
     notices.forEach(notice => {
       if (!notice.slot) return;
@@ -48,19 +65,22 @@ globalThis.Z2AEffects = (() => {
     const slot = notice.slot;
     slot.classList.remove('is-settled');
     slot.classList.add('is-collapsed');
+    layoutNotices();
     const remove = () => {
       clearTimeout(notice.cleanupTimer);
       slot.removeEventListener('transitionend', onEnd);
       slot.remove();
+      noticeObserver?.unobserve(notice.element);
       notice.animation?.cancel();
       if (!stack.childElementCount) {
         region.hidden = true;
-        hovered = false;
+        hovered = touchExpanded = false;
         updateNoticePause();
       }
+      layoutNotices();
     };
     const onEnd = event => {
-      if (event.target === slot && event.propertyName === 'grid-template-rows') remove();
+      if (event.target === slot && ['height', 'grid-template-rows'].includes(event.propertyName)) remove();
     };
     if (reducedMotion.matches) remove();
     else {
@@ -81,6 +101,8 @@ globalThis.Z2AEffects = (() => {
       slot.firstElementChild.append(notice.element);
       stack.append(slot);
       region.hidden = false;
+      slot.style.setProperty('--toast-height', `${notice.element.offsetHeight}px`);
+      noticeObserver?.observe(notice.element);
       // 建立零高度起点，让浏览器按内容实际高度展开，不固定卡片高度。
       slot.getBoundingClientRect();
       slot.classList.remove('is-collapsed');
@@ -99,6 +121,7 @@ globalThis.Z2AEffects = (() => {
         if (notices.includes(notice)) announcements.textContent = notice.message;
       });
     }
+    layoutNotices();
   }
 
   function dismissNotice(notice) {
@@ -133,10 +156,19 @@ globalThis.Z2AEffects = (() => {
       stack = region.querySelector('.toast-stack');
       announcements = region.querySelector('[role="status"]');
       region.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') { hovered = true; updateNoticePause(); } });
-      region.addEventListener('pointerleave', () => { hovered = false; updateNoticePause(); });
+      region.addEventListener('pointerleave', event => { if (event.pointerType !== 'touch') { hovered = false; updateNoticePause(); } });
+      region.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'touch' && region.classList.contains('is-stacked')) { touchExpanded = true; updateNoticePause(); }
+      });
+      document.addEventListener('pointerdown', event => {
+        if (touchExpanded && !region.contains(event.target)) { touchExpanded = false; updateNoticePause(); }
+      });
       region.addEventListener('focusin', updateNoticePause);
       region.addEventListener('focusout', () => requestAnimationFrame(updateNoticePause));
       document.body.append(region);
+      if (typeof ResizeObserver === 'function') noticeObserver = new ResizeObserver(entries => {
+        entries.forEach(({ target }) => target.closest('.toast-slot')?.style.setProperty('--toast-height', `${target.offsetHeight}px`));
+      });
       toastEasing = getComputedStyle(region).getPropertyValue('--ease-out').trim();
     }
     const duplicate = notices.find(item => item.message === message && item.type === type);
@@ -163,30 +195,73 @@ globalThis.Z2AEffects = (() => {
       content.append(...button.childNodes);
       const result = h(`<span class="copy-result" role="status">${icon('check', 15)}<span>${esc(message)}</span></span>`);
       result.querySelector('span').classList.toggle('visually-hidden', button.offsetWidth < 100);
-      state = { content, label: button.getAttribute('aria-label'), title: button.getAttribute('title') };
+      state = { content, label: button.getAttribute('aria-label'), hint: button.dataset.tooltip || button.getAttribute('title') };
       button.append(content, result);
       copies.set(button, state);
     }
     clearTimeout(state.timer);
     button.setAttribute('aria-label', message);
-    button.title = message;
+    setActionHint(button, message);
     button.classList.add('is-copied');
     state.timer = setTimeout(() => {
       button.classList.remove('is-copied');
       button.replaceChildren(...state.content.childNodes);
-      for (const [attribute, value] of [['aria-label', state.label], ['title', state.title]]) {
-        if (value === null) button.removeAttribute(attribute);
-        else button.setAttribute(attribute, value);
-      }
+      if (state.label === null) button.removeAttribute('aria-label');
+      else button.setAttribute('aria-label', state.label);
+      setActionHint(button, state.hint);
       copies.delete(button);
     }, 2000);
     return true;
+  }
+
+  function dockGlass(dock) {
+    if (!dock || typeof ResizeObserver !== 'function' || !CSS.supports('backdrop-filter', 'url("#glass")') || matchMedia('(forced-colors: active)').matches) return;
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg'), filter = document.createElementNS(ns, 'filter');
+    const map = document.createElementNS(ns, 'feImage'), displace = document.createElementNS(ns, 'feDisplacementMap');
+    svg.classList.add('dock-optics'); svg.setAttribute('aria-hidden', 'true'); svg.setAttribute('focusable', 'false');
+    filter.id = 'z2a-dock-lens';
+    for (const [name, value] of Object.entries({ x: '-20%', y: '-20%', width: '140%', height: '140%', 'color-interpolation-filters': 'sRGB' })) filter.setAttribute(name, value);
+    for (const [name, value] of Object.entries({ x: '0', y: '0', result: 'lens', preserveAspectRatio: 'none' })) map.setAttribute(name, value);
+    for (const [name, value] of Object.entries({ in: 'SourceGraphic', in2: 'lens', scale: '28', xChannelSelector: 'R', yChannelSelector: 'G' })) displace.setAttribute(name, value);
+    filter.append(map, displace); svg.append(filter); document.body.append(svg);
+    let previousSize = '';
+    const resize = new ResizeObserver(() => {
+      const width = dock.offsetWidth, height = dock.offsetHeight;
+      if (!width || !height) return;
+      const radius = Math.min(parseFloat(getComputedStyle(dock).borderTopLeftRadius) || 14, width / 2, height / 2);
+      const size = `${width}:${height}:${radius}`;
+      if (size === previousSize) return;
+      const ratio = Math.min(1, 320 / Math.max(width, height)), canvas = document.createElement('canvas');
+      canvas.width = Math.max(2, Math.ceil(width * ratio)); canvas.height = Math.max(2, Math.ceil(height * ratio));
+      const context = canvas.getContext('2d');
+      if (!context) return;
+      const image = context.createImageData(canvas.width, canvas.height), edge = Math.min(22, height / 3);
+      // Rounded lens normals bend the background at the rim and keep the centre flat.
+      for (let y = 0; y < canvas.height; y++) for (let x = 0; x < canvas.width; x++) {
+        const px = (x + .5) / ratio - width / 2, py = (y + .5) / ratio - height / 2;
+        const qx = Math.abs(px) - (width / 2 - radius), qy = Math.abs(py) - (height / 2 - radius);
+        const ox = Math.max(qx, 0), oy = Math.max(qy, 0), length = Math.hypot(ox, oy);
+        const depth = radius - length - Math.min(Math.max(qx, qy), 0);
+        const bend = depth >= 0 && depth < edge ? (1 - depth / edge) ** 2 : 0;
+        const nx = length ? Math.sign(px) * ox / length : qx > qy ? Math.sign(px) : 0;
+        const ny = length ? Math.sign(py) * oy / length : qy >= qx ? Math.sign(py) : 0;
+        const index = (y * canvas.width + x) * 4;
+        image.data[index] = 128 + nx * bend * 126; image.data[index + 1] = 128 + ny * bend * 126;
+        image.data[index + 2] = 128; image.data[index + 3] = 255;
+      }
+      context.putImageData(image, 0, 0);
+      map.setAttribute('width', width); map.setAttribute('height', height); map.setAttribute('href', canvas.toDataURL());
+      dock.classList.add('has-refraction'); previousSize = size;
+    });
+    resize.observe(dock);
   }
 
   // One bubble follows the navigation instead of remounting a hint for each icon.
   function dockHints(nav, positionPanel) {
     if (docks.has(nav)) return;
     docks.add(nav);
+    dockGlass(nav.querySelector('.dock'));
     const buttons = [...nav.querySelectorAll('.dock-item')];
     const tip = h('<span class="tooltip tooltip-compact dock-tooltip" aria-hidden="true" hidden></span>');
     const popover = typeof tip.showPopover === 'function';
@@ -239,7 +314,7 @@ globalThis.Z2AEffects = (() => {
 
   function tabs(nav) {
     if (!nav) return;
-    const active = nav.querySelector('.tab.is-selected');
+    const active = nav.querySelector('.tab.is-selected, button[aria-pressed="true"]');
     if (!active) return;
     let indicator = nav.querySelector('.tab-indicator');
     const fresh = !indicator;
@@ -250,6 +325,9 @@ globalThis.Z2AEffects = (() => {
       nav.prepend(indicator);
     }
     if (fresh) indicator.style.transition = 'none';
+    indicator.style.top = `${active.offsetTop - nav.clientTop}px`;
+    indicator.style.height = `${active.offsetHeight}px`;
+    indicator.style.bottom = 'auto';
     indicator.style.width = `${active.offsetWidth}px`;
     indicator.style.transform = `translateX(${active.offsetLeft - nav.clientLeft}px)`;
     nav.classList.add('has-tab-indicator');

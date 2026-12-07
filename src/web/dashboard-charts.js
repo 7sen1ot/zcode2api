@@ -74,11 +74,11 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
   modeSelect.value = mode;
   if (rangeId) root.querySelector(`#${CSS.escape(rangeId)}`).value = String(hours);
   const legend = root.querySelector('.combo-chart-legend');
+  let selectedSeries = null;
   const renderLegend = () => {
     legend.hidden = !series[mode].length;
     legend.setAttribute('aria-hidden', String(!series[mode].length));
-    legend.tabIndex = series[mode].length ? 0 : -1;
-    legend.innerHTML = series[mode].map(item => `<span title="${esc(item.label)} · ${fmtInt(item.tokens)} Token">${swatch(item)}<span>${esc(item.label)}</span></span>`).join('');
+    legend.innerHTML = series[mode].map(item => `<button type="button" class="combo-legend-item" data-series-key="${esc(item.key)}" aria-pressed="${item.key === selectedSeries}" data-tooltip="${esc(item.label)} · ${fmtInt(item.tokens)} Token">${swatch(item)}<span>${esc(item.label)}</span></button>`).join('');
   };
   renderLegend();
   const plot = root.querySelector('.combo-chart-plot'), tooltip = root.querySelector('.combo-chart-tooltip');
@@ -86,6 +86,30 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
   const headingRate = root.querySelector('[data-combo-rate]');
   const headingTokens = root.querySelector('[data-combo-tokens]');
   let active = -1, hits = [], columns = [], pulse = null, width = 0, painted = false;
+  const highlightSeries = key => {
+    root.classList.toggle('has-active-series', key !== null);
+    plot.querySelectorAll('.combo-segment').forEach(segment => segment.classList.toggle('is-active-series', segment.dataset.seriesKey === key));
+  };
+  legend.addEventListener('pointerover', event => {
+    const item = event.target.closest('[data-series-key]');
+    if (item) highlightSeries(item.dataset.seriesKey);
+  });
+  legend.addEventListener('pointerleave', () => highlightSeries(legend.querySelector(':focus-visible')?.dataset.seriesKey ?? selectedSeries));
+  legend.addEventListener('focusin', event => highlightSeries(event.target.closest('[data-series-key]')?.dataset.seriesKey ?? selectedSeries));
+  legend.addEventListener('focusout', event => { if (!legend.contains(event.relatedTarget)) highlightSeries(selectedSeries); });
+  legend.addEventListener('click', event => {
+    const item = event.target.closest('[data-series-key]');
+    if (!item) return;
+    selectedSeries = selectedSeries === item.dataset.seriesKey ? null : item.dataset.seriesKey;
+    legend.querySelectorAll('[data-series-key]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.seriesKey === selectedSeries)));
+    highlightSeries(selectedSeries);
+  });
+  legend.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      selectedSeries = null; highlightSeries(null);
+      legend.querySelectorAll('[aria-pressed]').forEach(button => button.setAttribute('aria-pressed', 'false'));
+    }
+  });
   const current = index => {
     const row = rows[index] || total;
     headingCaption.hidden = index < 0;
@@ -118,7 +142,7 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
         else item.removeAttribute('aria-describedby');
       });
       current(index);
-      const parts = partsFor(row).sort((a, b) => b.tokens - a.tokens);
+      const parts = partsFor(row).sort((a, b) => Number(b.key === selectedSeries) - Number(a.key === selectedSeries) || b.tokens - a.tokens);
       const details = parts.slice(0, 5).map(item => `<div><span>${swatch(item)}${esc(item.label)}</span><b>${fmtInt(item.tokens)}</b></div>`).join('');
       const rest = parts.slice(5);
       tooltip.innerHTML = `<strong>${esc(caption(row))}</strong><div><span><i class="combo-bar-key"></i>Token 消耗</span><b>${fmtInt(row.tokens)}</b></div>${details}${rest.length ? `<div><span>其余 ${rest.length} 项</span><b>${fmtInt(rest.reduce((sum, item) => sum + item.tokens, 0))}</b></div>` : ''}<div class="combo-tooltip-divider"><span><i class="combo-line-key"></i>缓存命中率</span><b>${rateText(row.rate)}</b></div><div><span>缓存读取</span><b>${fmtInt(row.cached)}</b></div><div><span>输入 Token</span><b>${fmtInt(row.input)}</b></div><div><span>输出 Token</span><b>${fmtInt(row.output)}</b></div><div><span>请求数</span><b>${fmtInt(row.reqs)}</b></div>`;
@@ -163,7 +187,7 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
         const segments = parts.map(item => {
           const segmentHeight = item.tokens / ceiling * (bottom - top);
           stacked += segmentHeight;
-          return `<rect class="combo-segment" style="--combo-series-color:${item.color}" x="${x(index) - barWidth / 2}" y="${bottom - stacked}" width="${barWidth}" height="${segmentHeight}"/>`;
+          return `<rect class="combo-segment" data-series-key="${esc(item.key)}" style="--combo-series-color:${item.color}" x="${x(index) - barWidth / 2}" y="${bottom - stacked}" width="${barWidth}" height="${segmentHeight}"/>`;
         }).join('');
         const clip = `${id}-bar-${index}`;
         return `<g class="combo-column" data-combo-column="${index}">${row.tokens ? `<defs><clipPath id="${clip}"><rect x="${x(index) - barWidth / 2}" y="${bottom - barHeight}" width="${barWidth}" height="${barHeight}" rx="${Math.min(4, barHeight / 2)}"/></clipPath></defs><g class="combo-bar" clip-path="url(#${clip})">${segments || `<rect x="${x(index) - barWidth / 2}" y="${bottom - barHeight}" width="${barWidth}" height="${barHeight}"/>`}</g>` : ''}</g>${showLabel ? `<text class="combo-axis" x="${x(index)}" y="${bottom + 24}" text-anchor="middle">${daily ? row.bucket.slice(5).replace('-', '/') : row.bucket.slice(11, 16)}</text>` : ''}`;
@@ -171,6 +195,7 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
       ${rows.map((row, index) => `<g class="combo-hit" data-combo-index="${index}" role="button" tabindex="${index === tab ? '0' : '-1'}" aria-label="${esc(caption(row))}，${fmtInt(row.tokens)} Token，缓存命中率${row.rate === null ? '无输入数据' : rateText(row.rate)}"><rect class="combo-hit-area" x="${left + step * index}" y="${top}" width="${step}" height="${bottom - top}"/><line class="combo-cursor" x1="${x(index)}" x2="${x(index)}" y1="${top}" y2="${bottom}"/>${row.rate !== null ? `<circle class="combo-point-pulse" cx="${x(index)}" cy="${y(row.rate)}" r="7"/><circle class="combo-active-dot" cx="${x(index)}" cy="${y(row.rate)}" r="4"/>` : ''}</g>`).join('')}</svg>${rows.some(row => row.reqs || row.tokens) ? '' : '<div class="combo-chart-empty">暂无调用数据</div>'}`;
     hits = [...plot.querySelectorAll('.combo-hit')];
     columns = [...plot.querySelectorAll('.combo-column')];
+    highlightSeries(selectedSeries);
     if (!painted && !tokenCacheMotion.matches && !root.closest('.no-anim')) {
       plot.querySelectorAll('.combo-bar').forEach((bar, index) => bar.animate?.([{ transform: 'scaleY(.03)', opacity: .3 }, { transform: 'scaleY(1)', opacity: 1 }], { duration: 360, delay: Math.min(index * 8, 120), fill: 'backwards', easing: 'cubic-bezier(.22, 1, .36, 1)' }));
     }
@@ -217,6 +242,7 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
   modeSelect.addEventListener('change', () => {
     mode = modeSelect.value === 'key' ? 'key' : 'model';
     localStorage.setItem('z2a_usage_chart_mode', mode);
+    selectedSeries = null;
     clear();
     renderLegend();
     draw(true);

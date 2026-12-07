@@ -57,7 +57,7 @@ globalThis.Z2ALogs = (() => {
     const button = main.querySelector('#log-live');
     if (!button) return;
     button.classList.add('is-reconnecting');
-    button.title = '刷新失败，正在重连；当前记录已保留';
+    setActionHint(button, '刷新失败，正在重连；当前记录已保留');
     button.lastChild.textContent = '重连中';
   }
   function updateLiveButton(main) {
@@ -66,7 +66,7 @@ globalThis.Z2ALogs = (() => {
     const live = logLive && logPage === 1;
     button.classList.remove('is-reconnecting');
     button.setAttribute('aria-pressed', String(live));
-    button.title = live ? `约每 ${refreshInterval / 1000} 秒刷新；编辑筛选、查看详情时暂缓` : !logLive ? '开启实时刷新' : '查看历史时暂停；点击返回最新记录';
+    setActionHint(button, live ? `约每 ${refreshInterval / 1000} 秒刷新；编辑筛选、查看详情时暂缓` : !logLive ? '开启实时刷新' : '查看历史时暂停；点击返回最新记录');
     button.lastChild.textContent = live ? '实时' : '已暂停';
   }
   function queryFor(fresh = false) {

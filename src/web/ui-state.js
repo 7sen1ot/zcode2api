@@ -48,6 +48,11 @@ globalThis.Z2AUI = (() => {
     const start = (current - 1) * size;
     return { items: items.slice(start, start + size), page: current, pageSize: size, pages, total: items.length, start: items.length ? start + 1 : 0, end: Math.min(start + size, items.length) };
   }
+  function sortRows(rows, column = 1, direction = 'desc') {
+    const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+    const order = direction === 'asc' ? 1 : -1;
+    return [...rows].sort((a, b) => order * (typeof a[column] === 'number' && typeof b[column] === 'number' ? a[column] - b[column] : collator.compare(String(a[column] ?? ''), String(b[column] ?? ''))));
+  }
   function pageNumberButtons(current, pages, attribute) {
     const candidates = new Set([1, pages]);
     for (let n = Math.max(1, current - 2); n <= Math.min(pages, current + 2); n++) candidates.add(n);
@@ -59,5 +64,5 @@ globalThis.Z2AUI = (() => {
       return `${gap}<button type="button" ${attribute}="${page}" aria-label="第 ${page} 页"${active}>${page}</button>`;
     }).join('');
   }
-  return Object.freeze({ readRoute, routeHash, usageTimeline, paginate, pageNumberButtons });
+  return Object.freeze({ readRoute, routeHash, usageTimeline, paginate, sortRows, pageNumberButtons });
 })();

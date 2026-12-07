@@ -61,7 +61,7 @@ async function mountSettingsUpdate(main, mirrorChanged) {
     btnLoading(check, requesting && !busy);
     install.hidden = !available || !info?.supported;
     install.disabled = requesting || busy || !info?.supported || !info?.asset_ready;
-    install.title = info?.reason || info?.asset_reason || '';
+    setActionHint(install, info?.reason || info?.asset_reason || '');
     const manual = $('#update-manual', panel);
     manual.hidden = sourceMode || !canCheck || !!info?.supported;
     const container = info?.deployment === 'container';
