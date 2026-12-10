@@ -134,16 +134,16 @@ func (s *responseStore) remember(entry responseEntry, parent *responseHistory, i
 	}
 	// Share history across continuations and branches, including when a parent
 	// response is later evicted or explicitly deleted.
-	itemBytes := len(shared.JSON(items))
+	itemBytes := shared.JSONSize(items)
 	history := &responseHistory{parent: parent, items: items, count: len(items), bytes: itemBytes, totalBytes: itemBytes}
 	if parent != nil {
 		history.count += parent.count
 		history.totalBytes += parent.totalBytes
 	}
-	entry.Bytes = len(shared.JSON(entry.Response)) + len(entry.SessionID) + len(entry.InstructionMode)
+	entry.Bytes = shared.JSONSize(entry.Response) + len(entry.SessionID) + len(entry.InstructionMode)
 	toolBytes := 0
 	if entry.Tools != nil {
-		entry.Bytes += len(shared.JSON(entry.ToolOptions))
+		entry.Bytes += shared.JSONSize(entry.ToolOptions)
 		toolBytes = entry.Tools.bytes
 	}
 	if entry.Bytes+history.totalBytes+toolBytes > maxResponseBytes {

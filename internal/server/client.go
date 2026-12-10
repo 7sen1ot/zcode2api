@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -159,7 +160,7 @@ func (a *App) api(ctx context.Context, account shared.M, method, path, token str
 	}()
 	var reader io.Reader
 	if body != nil {
-		reader = strings.NewReader(shared.JSON(body))
+		reader = bytes.NewReader(shared.JSONBytes(body))
 	}
 	req, e := http.NewRequestWithContext(ctx, method, path, reader)
 	if e != nil {
@@ -206,7 +207,7 @@ func (a *App) api(ctx context.Context, account shared.M, method, path, token str
 	if len(b) > 32<<20 {
 		return fault.ApiResult{}, fault.Invalid("上游响应超过 32MB")
 	}
-	j := shared.Obj(shared.Parse(string(b), nil))
+	j := shared.Obj(shared.ParseBytes(b, nil))
 	result = fault.ApiResult{Status: res.StatusCode, JSON: j, Header: res.Header, OK: res.StatusCode == 200 && (shared.CodeIs(j["code"], 0) || shared.CodeIs(j["code"], 200))}
 	if !result.OK {
 		result.Failure = fault.Classify(fault.UpstreamHTTPFailure(res, b[:min(len(b), 64<<10)]))

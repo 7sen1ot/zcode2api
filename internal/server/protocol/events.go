@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"strings"
@@ -11,38 +12,69 @@ import (
 type Frame struct{ Data, Raw string }
 
 func ReadSSE(body io.Reader, consume func(Frame) error) error {
+	return readSSE(body, consume, true)
+}
+
+// ReadSSEData keeps the same framing and size checks without copying raw events.
+func ReadSSEData(body io.Reader, consume func(Frame) error) error {
+	return readSSE(body, consume, false)
+}
+
+func readSSE(body io.Reader, consume func(Frame) error, preserveRaw bool) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), 32<<20)
-	lines := []string{}
+	var lines, data []string
+	hasLines := false
 	size := 0
 	flush := func() error {
-		if len(lines) == 0 {
+		size = 0
+		if !hasLines {
 			return nil
 		}
-		f := Frame{Raw: strings.Join(lines, "\n") + "\n\n"}
-		data := []string{}
-		for _, line := range lines {
-			if strings.HasPrefix(line, "data:") {
-				data = append(data, strings.TrimPrefix(line[5:], " "))
-			}
+		f := Frame{Data: strings.Join(data, "\n")}
+		if preserveRaw {
+			f.Raw = strings.Join(lines, "\n") + "\n\n"
 		}
-		f.Data = strings.Join(data, "\n")
-		lines = nil
-		size = 0
+		// Reuse small index slices without retaining strings from prior frames
+		// or the capacity of an unusually large multiline event.
+		clear(lines)
+		if cap(lines) > 64 {
+			lines = nil
+		} else {
+			lines = lines[:0]
+		}
+		clear(data)
+		if cap(data) > 64 {
+			data = nil
+		} else {
+			data = data[:0]
+		}
+		hasLines = false
 		return consume(f)
 	}
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := scanner.Bytes()
 		size += len(line) + 1
 		if size > 32<<20 {
 			return fmt.Errorf("上游 SSE 事件超过 32MB")
 		}
-		if line == "" {
+		if len(line) == 0 {
 			if e := flush(); e != nil {
 				return e
 			}
 		} else {
-			lines = append(lines, line)
+			hasLines = true
+			isData := bytes.HasPrefix(line, []byte("data:"))
+			if preserveRaw || isData {
+				// Copy retained lines: the scanner reuses its byte buffer.
+				text := string(line)
+				if preserveRaw {
+					lines = append(lines, text)
+				}
+				if isData {
+					data = append(data, strings.TrimPrefix(text[5:], " "))
+				}
+			}
 		}
 	}
 	if e := scanner.Err(); e != nil {

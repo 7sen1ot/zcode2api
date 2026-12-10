@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -420,6 +421,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	if e != nil {
 		return nil, &fault.Failure{Kind: "invalid", Message: e.Error()}
 	}
+	var encodedBody []byte
 	for verificationAttempt := 0; ; verificationAttempt++ {
 		step.Stage = "verification"
 		var f *fault.Failure
@@ -427,7 +429,11 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if f != nil {
 			return nil, f
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", a.origin+"/api/v1/zcode-plan/anthropic/v1/messages", strings.NewReader(shared.JSON(upstreamBody)))
+		if encodedBody == nil {
+			// Verification changes headers, not the immutable model payload.
+			encodedBody = shared.JSONBytes(upstreamBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", a.origin+"/api/v1/zcode-plan/anthropic/v1/messages", bytes.NewReader(encodedBody))
 		if err != nil {
 			return nil, &fault.Failure{Message: err.Error()}
 		}
@@ -651,7 +657,11 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		}
 	}
 	streamActivity := false
-	e = wire.ReadSSE(res.Body, func(f wire.Frame) error {
+	readSSE := wire.ReadSSEData
+	if o.Stream && o.Protocol == "anthropic" {
+		readSSE = wire.ReadSSE
+	}
+	e = readSSE(res.Body, func(f wire.Frame) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -931,11 +941,6 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 			admit()
 		}
 		if o.Stream && o.Protocol == "anthropic" {
-			nativePending = append(nativePending, f)
-			pendingBytes += len(f.Raw)
-			if step.Delivery != fault.InferenceStarted && pendingBytes > 1<<20 {
-				return fault.ProviderFailure(shared.M{"message": "上游 SSE 前导事件超过 1MB"}, 502, "")
-			}
 			if step.Delivery == fault.InferenceStarted {
 				for _, p := range nativePending {
 					if e := emit(wire.Event{Type: "native_event", Frame: p}); e != nil {
@@ -944,6 +949,16 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 				}
 				nativePending = nil
 				pendingBytes = 0
+				// Only pre-admission events need buffering. Forward later frames directly.
+				if e := emit(wire.Event{Type: "native_event", Frame: f}); e != nil {
+					return e
+				}
+			} else {
+				nativePending = append(nativePending, f)
+				pendingBytes += len(f.Raw)
+				if pendingBytes > 1<<20 {
+					return fault.ProviderFailure(shared.M{"message": "上游 SSE 前导事件超过 1MB"}, 502, "")
+				}
 			}
 		}
 		if stopped {

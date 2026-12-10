@@ -287,7 +287,7 @@ func (a *App) logUsage(o inferOptions, r *wire.Result, f *fault.Failure, account
 	total := wire.CountedTokens(u)
 	const insert = `INSERT INTO usage_log(request_id,ts,key_id,client_ip,account_id,family,model,reasoning_level,stream,attempt_count,rotated_accounts,status,error_code,error_message,ttft_ms,total_ms,tokens_in,tokens_out,tokens_reasoning,cache_read,cache_write,prompt_hash,timings,trace_id,error_detail,attempt_usage,tokens_total)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-	args := []any{o.ID, shared.NowMS(), o.Key["id"], o.IP, account["id"], account["family"], o.Model, shared.Nullable(o.Level), shared.Integer(o.Stream), len(attempts), shared.JSON(rotated), status, code, message, timings["ttft_ms"], timings["total_ms"], u["inputTokens"], u["outputTokens"], u["reasoningTokens"], u["cacheReadTokens"], u["cacheWriteTokens"], shared.Hash(shared.JSON(o.Body))[:12], shared.JSON(timings), shared.Nullable(trace), detail, shared.JSON(attempts), total}
+	args := []any{o.ID, shared.NowMS(), o.Key["id"], o.IP, account["id"], account["family"], o.Model, shared.Nullable(o.Level), shared.Integer(o.Stream), len(attempts), shared.JSON(rotated), status, code, message, timings["ttft_ms"], timings["total_ms"], u["inputTokens"], u["outputTokens"], u["reasoningTokens"], u["cacheReadTokens"], u["cacheWriteTokens"], shared.JSONHash(o.Body)[:12], shared.JSON(timings), shared.Nullable(trace), detail, shared.JSON(attempts), total}
 	if total == nil {
 		row, err := a.db.Exec(insert, args...)
 		if err == nil {

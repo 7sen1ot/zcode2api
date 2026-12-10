@@ -37,7 +37,8 @@ func blocks(v any) ([]any, error) {
 		c := shared.Obj(v)
 		switch shared.Str(c["type"]) {
 		case "text", "image", "document", "tool_use", "tool_result", "thinking", "redacted_thinking":
-			out = append(out, shared.Clone(c))
+			// Native blocks are read-only throughout request preparation.
+			out = append(out, c)
 		case "input_text", "output_text":
 			out = append(out, shared.M{"type": "text", "text": c["text"]})
 		case "image_url", "input_image":
@@ -96,18 +97,31 @@ func conversationMessages(messages []any) []any {
 		if m["role"] != "user" {
 			continue
 		}
-		results, other := []any{}, []any{}
-		for _, value := range shared.Arr(m["content"]) {
-			block := shared.Obj(value)
-			if block["type"] == "tool_result" {
-				results = append(results, value)
-			} else {
-				other = append(other, value)
+		content := shared.Arr(m["content"])
+		resultCount, needsOrder := 0, false
+		for i, value := range content {
+			if shared.Obj(value)["type"] == "tool_result" {
+				needsOrder = needsOrder || resultCount != i
+				resultCount++
 			}
 		}
-		if len(results) > 0 {
-			m["content"] = append(results, other...)
+		if !needsOrder {
+			continue
 		}
+		// Most turns are already ordered. Reorder only when necessary, in
+		// one new slice so shared content remains immutable.
+		ordered := make([]any, len(content))
+		resultIndex, otherIndex := 0, resultCount
+		for _, value := range content {
+			if shared.Obj(value)["type"] == "tool_result" {
+				ordered[resultIndex] = value
+				resultIndex++
+			} else {
+				ordered[otherIndex] = value
+				otherIndex++
+			}
+		}
+		m["content"] = ordered
 	}
 	return out
 }
@@ -280,7 +294,9 @@ func ResponseMessages(input any, instructions *InstructionContext, tools *ToolCa
 	conversation := false
 	for _, v := range shared.Arr(input) {
 		if history, ok := v.(nativeAssistantHistory); ok {
-			out = append(out, shared.M{"role": "assistant", "content": shared.CloneValue(history.Content)})
+			// Stored native blocks are immutable. Clipping forces an adjacent
+			// turn merge to allocate instead of appending into shared history.
+			out = append(out, shared.M{"role": "assistant", "content": slices.Clip(history.Content)})
 			conversation = true
 			continue
 		}

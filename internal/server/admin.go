@@ -435,6 +435,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		a.cfg, a.overrides = next, over
 		a.configMu.Unlock()
+		a.notifyAvailable()
 		if b["poll_concurrency"] != nil {
 			shared.Wake(a.pollWake)
 		}
@@ -594,6 +595,33 @@ func percentiles(values []float64) shared.M {
 	return shared.M{"p50": values[len(values)/2], "p95": values[min(len(values)-1, int(float64(len(values))*0.95))]}
 }
 
+func (a *App) usageTTFTPercentiles(ctx context.Context, since, until int64) (shared.M, error) {
+	rows, err := a.db.QueryContext(ctx, "SELECT ttft_ms FROM usage_log WHERE ts>=? AND ts<=? AND status='success' AND ttft_ms IS NOT NULL", since, until)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// Percentiles need only numbers, not a map and a second row collection per sample.
+	values := []float64{}
+	var value any
+	for rows.Next() {
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		if b, ok := value.([]byte); ok {
+			value = string(b)
+		}
+		values = append(values, shared.Num(value))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return percentiles(values), nil
+}
+
 func (a *App) usageChartRows(ctx context.Context, since, until int64, format string) ([]any, []any) {
 	rows := a.rowsContext(ctx, "SELECT strftime('"+format+"',u.ts/1000,'unixepoch','localtime') bucket,u.model,u.key_id,k.name key_name,COUNT(*) reqs,COALESCE(SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END),0) ok,COALESCE(SUM(u.tokens_in),0) tin,COALESCE(SUM(u.tokens_out),0) tout,COALESCE(SUM(u.cache_read),0) cached_tokens,COALESCE(SUM(u.tokens_reasoning),0) treason,COALESCE(SUM(u.ttft_ms),0) ttft_total,COUNT(u.ttft_ms) ttft_count FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY bucket,u.model,u.key_id ORDER BY bucket,u.model,u.key_id", since, until)
 	byHour, breakdown := []any{}, []any{}
@@ -639,11 +667,10 @@ func (a *App) usageStats(r *http.Request) shared.M {
 		unit, format = "day", "%Y-%m-%d"
 	}
 	byHour, breakdown := a.usageChartRows(ctx, since, until, format)
-	ttfts := []float64{}
-	for _, v := range readRows("SELECT ttft_ms FROM usage_log WHERE ts>=? AND ts<=? AND status='success' AND ttft_ms IS NOT NULL", since, until) {
-		ttfts = append(ttfts, shared.Num(shared.Obj(v)["ttft_ms"]))
+	ttft, err := a.usageTTFTPercentiles(ctx, since, until)
+	if err != nil && ctx.Err() == nil {
+		a.log.Printf("database query: %v", err)
 	}
-	ttft := percentiles(ttfts)
 	return shared.M{
 		"hours":              hours,
 		"time_unit":          unit,

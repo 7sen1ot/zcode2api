@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"zcode2api/internal/server/fault"
@@ -59,7 +60,7 @@ func NewToolCatalog(ctx context.Context, root string, value any, protocol string
 				return nil, fault.Invalid("mcp_toolset 需要非空且唯一的 mcp_server_name")
 			}
 			mcpToolsets[server] = true
-			c.Tools = append(c.Tools, shared.Clone(t))
+			c.Tools = append(c.Tools, maps.Clone(t))
 			continue
 		}
 		if protocol == "responses" && shared.Str(t["type"]) == "namespace" {
@@ -127,7 +128,9 @@ func (c *ToolCatalog) add(t shared.M, namespace, namespaceDescription string) er
 	definition := toolDefinition{Name: name, Namespace: namespace, Kind: kind, UpstreamName: upstreamName}
 	var converted shared.M
 	if c.protocol == "anthropic" {
-		converted = shared.Clone(t)
+		// Schemas and other nested fields remain read-only; only the
+		// converted top-level fields can change.
+		converted = maps.Clone(t)
 	} else if hostedSearch {
 		var err error
 		converted, err = convertWebSearch(t)

@@ -525,7 +525,7 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 		if keepTools {
 			entry.Tools = reusedTools
 			if definitions := shared.Arr(payload["tools"]); entry.Tools == nil && len(definitions) > 0 {
-				entry.Tools = &responseToolSet{definitions: definitions, bytes: len(shared.JSON(definitions))}
+				entry.Tools = &responseToolSet{definitions: definitions, bytes: shared.JSONSize(definitions)}
 			}
 			if entry.Tools != nil {
 				entry.ToolOptions = shared.M{}

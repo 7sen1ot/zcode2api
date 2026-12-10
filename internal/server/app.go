@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -344,7 +345,7 @@ func updateHealthHost(address *net.TCPAddr) string {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = io.WriteString(w, shared.JSON(v))
+	_, _ = w.Write(shared.JSONBytes(v))
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
@@ -366,11 +367,10 @@ func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
 			return nil, &fault.Failure{Status: http.StatusBadRequest, Kind: "invalid", Code: "request_body_read_error", Message: "未能完整读取请求体", LocalOnly: true}
 		}
 	}
-	body := string(b)
-	if strings.TrimSpace(body) == "" {
+	if len(bytes.TrimSpace(b)) == 0 {
 		return shared.M{}, nil
 	}
-	v := shared.Parse(body, nil)
+	v := shared.ParseBytes(b, nil)
 	m, ok := v.(map[string]any)
 	if !ok {
 		return nil, fault.Invalid("请求体必须为 JSON 对象")

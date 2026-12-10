@@ -318,18 +318,24 @@ func (a *App) applyBalance(r, b shared.M, snapshot bool) bool {
 	}
 	a.balances.markAppliedLocked(id, b)
 	a.mu.Lock()
+	availabilityChanged := false
 	if s := a.states[id]; s != nil && (s.QuotaExhausted || len(s.exhaustedModels) > 0) {
 		data, now := accountdata.BalancePayload(b["raw"]), shared.NowMS()
 		if accountdata.RemainingBalance(data, now) > 0 {
+			availabilityChanged = s.QuotaExhausted
 			s.QuotaExhausted = false
 		}
 		for model := range s.exhaustedModels {
 			if accountdata.RemainingForModel(data, model, now) > 0 {
 				delete(s.exhaustedModels, model)
+				availabilityChanged = true
 			}
 		}
 	}
-	a.notifyAvailableLocked()
+	// Persisted eligibility changes already notify through updateAccount.
+	if availabilityChanged {
+		a.notifyAvailableLocked()
+	}
 	a.mu.Unlock()
 	if snapshot {
 		if err := a.saveBalanceSnapshot(id, shared.Arr(b["balances"])); err != nil {

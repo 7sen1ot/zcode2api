@@ -34,6 +34,13 @@ func cooldownDelay(base time.Duration, failures int) time.Duration {
 	return min(riskCooldownLimit, base*time.Duration(1<<uint(max(0, min(7, failures)-1))))
 }
 
+func (entry *upstreamCooldown) retryAfter() time.Duration {
+	if delay := time.Until(entry.until); delay > 0 {
+		return delay
+	}
+	return time.Second // A recovery probe is still in flight.
+}
+
 func (entry *upstreamCooldown) refusal() *fault.Failure {
 	failure := entry.failure
 	failure.Detail = fault.FailureDetail(&failure)
@@ -41,10 +48,7 @@ func (entry *upstreamCooldown) refusal() *fault.Failure {
 	failure.Detail["cooldown_until"] = entry.until.UnixMilli()
 	failure.Detail["cooldown_step"] = entry.failures
 	failure.InferenceOutcome, failure.ProxyFailover, failure.Attempts = "", false, 0
-	failure.RetryAfter = time.Until(entry.until)
-	if failure.RetryAfter <= 0 {
-		failure.RetryAfter = time.Second // A recovery probe is still in flight.
-	}
+	failure.RetryAfter = entry.retryAfter()
 	failure.CooldownRecorded, failure.LocalOnly = true, true
 	return &failure
 }
@@ -244,6 +248,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 			return
 		}
 		done = true
+		cooldownChanged := len(probes) > 0
 		if failure != nil && failure.Kind == "auth" {
 			pauseKey = scope.account
 		}
@@ -277,6 +282,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 				key, delay = scope.model, 0
 			}
 			if key != "" {
+				cooldownChanged = true
 				failure.SharedRestriction = key != scope.account && key != scope.model
 				if key != scope.model {
 					pauseKey = key
@@ -302,7 +308,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 		}
 		// The inference slot release wakes dispatch after account health and
 		// sticky state have been published, including failures before model I/O.
-		if !admitted.inference {
+		if !admitted.inference && cooldownChanged {
 			a.notifyAvailableLocked()
 		}
 	}

@@ -224,6 +224,40 @@ func (a *App) eligibleSchedulingPools(snapshot []schedulingPool, model string, n
 	return pools
 }
 
+// Only queued requests need time-based eligibility checks. Share the next
+// boundary across a dispatch snapshot instead of reloading it every second.
+func nextSchedulingExpiry(pools []schedulingPool, now, minWindow int64) int64 {
+	var next int64
+	include := func(at int64) {
+		if at > now && (next == 0 || at < next) {
+			next = at
+		}
+	}
+	for _, pool := range pools {
+		for i := range pool.accounts {
+			account := &pool.accounts[i]
+			include(account.jwtExpiresAt - 30000)
+			if shared.Truth(account.row["card_expires_at"]) {
+				include(account.cardExpiresAt - minWindow + 1)
+			}
+			if account.balance == nil {
+				account.balance = accountdata.BalanceData(account.row)
+			}
+			for _, value := range shared.Arr(account.balance["plans"]) {
+				plan := shared.Obj(value)
+				if plan["status"] == "active" {
+					include(shared.Integer(plan["ends_at"]) * 1000)
+				}
+			}
+			for _, value := range shared.Arr(account.balance["balances"]) {
+				bucket := shared.Obj(value)
+				include(shared.Integer(shared.First(bucket["expires_at"], bucket["period_end"])) * 1000)
+			}
+		}
+	}
+	return next
+}
+
 // The snapshot includes every active, authorized account, even if dispatch
 // currently skips it. Busy slots, cooldowns, request exclusions and a quota
 // refusal awaiting a fresh balance are not evidence for moving a binding.
@@ -263,7 +297,8 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 	if o.Recovery != nil && o.Recovery.key != poolKey {
 		a.releasePoolRecoveryLocked(o.Recovery)
 	}
-	var cooling *fault.Failure
+	var cooling *upstreamCooldown
+	var coolingWait time.Duration
 	if poolCooldown != nil && (time.Now().Before(poolCooldown.until) || poolCooldown.probing && (poolCooldown.recovery == nil || poolCooldown.recovery.owner != o.Recovery)) {
 		return accountAssignment{failure: poolCooldown.refusal()}, false
 	}
@@ -356,18 +391,18 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 			}
 			// One account must clear every applicable restriction. Across
 			// eligible accounts only the earliest such recovery matters.
-			var blocked *fault.Failure
+			var blocked *upstreamCooldown
+			var blockedWait time.Duration
 			for _, entry := range []*upstreamCooldown{a.upstreamCooldowns[a.accountCooldownKey(c.id)], a.upstreamCooldowns[a.modelCooldownKey(c.id, o.Model)], o.Throttle.accounts[c.id]} {
 				if entry != nil && (time.Now().Before(entry.until) || entry.probing) {
-					f := entry.refusal()
-					if blocked == nil || f.RetryAfter > blocked.RetryAfter {
-						blocked = f
+					if delay := entry.retryAfter(); blocked == nil || delay > blockedWait {
+						blocked, blockedWait = entry, delay
 					}
 				}
 			}
 			if blocked != nil {
-				if cooling == nil || blocked.RetryAfter < cooling.RetryAfter {
-					cooling = blocked
+				if cooling == nil || blockedWait < coolingWait {
+					cooling, coolingWait = blocked, blockedWait
 				}
 				continue
 			}
@@ -404,10 +439,12 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 			return assignment, upstreamBusy
 		}
 	}
-	if assignment.busy && !isThrottle(cooling) {
-		cooling = nil
+	if cooling != nil && (!assignment.busy || isThrottle(&cooling.failure)) {
+		// Candidate comparison needs only deadlines. Clone diagnostic details
+		// once, only when this refusal is actually returned to the caller.
+		assignment.failure = cooling.refusal()
+		assignment.failure.RetryAfter = coolingWait
 	}
-	assignment.failure = cooling
 	return assignment, upstreamBusy
 }
 
@@ -533,16 +570,18 @@ func (a *App) availability() <-chan struct{} {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.available == nil {
-		a.available = make(chan struct{})
+		a.available = make(chan struct{}, 1)
 	}
 	return a.available
 }
 
 func (a *App) notifyAvailableLocked() {
-	if a.available != nil {
-		close(a.available)
+	if a.available == nil {
+		a.available = make(chan struct{}, 1)
 	}
-	a.available = make(chan struct{})
+	// The queue has one dispatcher; a pending notification covers every
+	// state change published before its next dispatch pass.
+	shared.Wake(a.available)
 }
 
 func (a *App) notifyAvailable() { a.mu.Lock(); a.notifyAvailableLocked(); a.mu.Unlock() }
@@ -599,20 +638,31 @@ func (a *App) acquire(ctx context.Context, o inferOptions, skip map[string]bool,
 
 // One dispatcher owns wakeups and cooldown timers for the entire queue.
 func (a *App) runAccountQueue() {
+	changed := a.availability()
 	for a.ctx.Err() == nil {
-		changed := a.availability()
+		// Consume changes before reading state. Changes during or after the
+		// pass remain queued, including those racing with the timer setup.
+		select {
+		case <-changed:
+		default:
+		}
+		dispatchAt := shared.NowMS()
 		a.dispatchAccounts()
 		a.scheduleMu.Lock()
-		queued := len(a.waiters) > 0
-		delay := a.nextBusyDelay()
+		var wakeAt time.Time
 		for _, w := range a.waiters {
-			delay = min(delay, max(0, time.Until(w.wakeAt)))
+			if wakeAt.IsZero() || w.wakeAt.Before(wakeAt) {
+				wakeAt = w.wakeAt
+			}
+		}
+		if !wakeAt.IsZero() {
+			wakeAt = a.nextBusyWake(wakeAt, dispatchAt)
 		}
 		a.scheduleMu.Unlock()
 		var timer *time.Timer
 		var tick <-chan time.Time
-		if queued {
-			timer = time.NewTimer(delay)
+		if !wakeAt.IsZero() {
+			timer = time.NewTimer(max(0, time.Until(wakeAt)))
 			tick = timer.C
 		}
 		select {
@@ -636,8 +686,10 @@ func (a *App) dispatchAccounts() {
 	// Share database state within this pass only. Each assignment checks live
 	// occupancy and cooldowns when reserving a slot.
 	type snapshot struct {
-		pools []schedulingPool
-		err   error
+		pools        []schedulingPool
+		err          error
+		expiryAt     int64
+		expiryLoaded bool
 	}
 	snapshots := make(map[string]snapshot)
 	lastByGroupOrder := make(map[string]*accountWaiter)
@@ -645,6 +697,8 @@ func (a *App) dispatchAccounts() {
 		lastByGroupOrder[shared.Str(w.o.Key["group_order"])] = w
 	}
 	minWindow := int64(shared.Num(shared.Fallback(a.configValue("retry", "min_request_window_sec"), 60)) * 1000)
+	// A boundary crossed during this pass must cause an immediate recheck.
+	snapshotAt := shared.NowMS()
 	pending := a.waiters[:0]
 	for _, w := range a.waiters {
 		groupOrder := shared.Str(w.o.Key["group_order"])
@@ -698,6 +752,18 @@ func (a *App) dispatchAccounts() {
 			if waitBusy && !upstreamBusy && !w.deadline.IsZero() && w.deadline.Before(w.wakeAt) {
 				w.wakeAt = w.deadline
 			}
+			if !candidates.expiryLoaded {
+				candidates.expiryAt = nextSchedulingExpiry(candidates.pools, snapshotAt, minWindow)
+				candidates.expiryLoaded = true
+				if !last {
+					snapshots[groupOrder] = candidates
+				}
+			}
+			if candidates.expiryAt > 0 {
+				if expiry := time.UnixMilli(candidates.expiryAt); expiry.Before(w.wakeAt) {
+					w.wakeAt = expiry
+				}
+			}
 			pending = append(pending, w)
 		} else {
 			w.result <- assigned
@@ -707,16 +773,18 @@ func (a *App) dispatchAccounts() {
 	a.waiters = pending
 }
 
-func (a *App) nextBusyDelay() time.Duration {
+func (a *App) nextBusyWake(wakeAt time.Time, dispatchAt int64) time.Time {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delay := time.Second
 	for _, s := range a.states {
-		if s.BusyUntil > shared.NowMS() {
-			delay = min(delay, time.Duration(s.BusyUntil-shared.NowMS())*time.Millisecond)
+		// Also recheck deadlines crossed while dispatch was reading state.
+		if s.BusyUntil > dispatchAt {
+			if ready := time.UnixMilli(s.BusyUntil); ready.Before(wakeAt) {
+				wakeAt = ready
+			}
 		}
 	}
-	return max(time.Millisecond, delay)
+	return wakeAt
 }
 
 func (a *App) admitAccount(account shared.M) {
