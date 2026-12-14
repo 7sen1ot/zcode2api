@@ -62,14 +62,18 @@ Chat 的语法位于 `custom.format.grammar.{syntax,definition}`，Responses 位
 
 ### 模板与去重
 
-「设置 → 请求模板」默认使用 `main`。两种模板接收调用方指令的位置不同。
+「设置 → 请求模板」默认使用 `main`。切换到 `subagent` 后，网关使用独立的子代理模板，省略主模板中的网络安全提示段落。模板选择只影响转发的请求内容，上游服务仍独立执行内容审核。
 
 | 模板 | 上游 system 块 | 调用方文本的位置 |
 | --- | --- | --- |
 | `main` | 三个内置文本块 | 合并到第三块末尾 |
-| `subagent` | 固定身份和可选正文，共两个文本块 | 合并到第二块末尾。四项正文默认关闭，此时只保留调用方提供的正文。 |
+| `subagent` | 固定身份和可选正文，共两个文本块 | 合并到第二块末尾。所有可选项默认关闭，此时正文只保留调用方提供的内容。 |
 
-合并上游 system 文本块时可保留一致的 `cache_control`。传到合并步骤的非文本块、额外字段或相互冲突的缓存策略会返回请求错误。OpenAI developer 和中途指令经过角色转换，原块的缓存标记不会随指令文本转入新块。请求头 `X-Zcode-Template-Mode` 可覆盖全局模板，同时提供的 `X-Zcode-Session-Type` 须与所选模板一致。[模板实现](../internal/protocol/zcode_system.go) · [角色转换](../internal/protocol/instruction_context.go)
+要在 `subagent` 中加入自定义提示词，开启「Web 插入内容」，填写「插入内容」并保存。开启后留空会使用程序内置的提示词。如需停用插入，请关闭该选项。其余五项正文可独立开关，分别是 Harness、Files & URLs、Inline Code Comments、Finishing work 和 Memory, notes and feedback。
+
+客户端可以用 `X-Zcode-Template-Mode` 为单次请求指定 `main` 或 `subagent`。只传 `X-Zcode-Session-Type` 时，网关按会话类型选择模板。两个请求头同时提供时必须一致，均未提供时使用控制台或配置文件中的默认模板。
+
+合并上游 system 文本块时可保留一致的 `cache_control`。传到合并步骤的非文本块、额外字段或相互冲突的缓存策略会返回请求错误。OpenAI developer 和中途指令经过角色转换，原块的缓存标记不会随指令文本转入新块。[模板选择](../internal/server/gateway_request.go) · [模板实现](../internal/protocol/zcode_system.go) · [角色转换](../internal/protocol/instruction_context.go)
 
 去重按已知完整内容匹配，兼容默认段落内的空白差异和身份末尾句号：
 

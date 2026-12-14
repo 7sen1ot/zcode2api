@@ -62,79 +62,58 @@
 
 ## 安全验证
 
-推理验证默认关闭，可在「设置 → 上游安全验证」调整。领卡根据活动的验证要求单独处理，修改推理策略不影响领卡。验证码配置查询不携带账号令牌。
+普通推理通过 HTTP 转发，不运行验证 SDK，也不预取验证票据。「设置 → 上游安全验证」中的服务端浏览器配置供领卡和账号注册使用。上游要求人工验证时，请按官方页面或客户端的提示操作。
 
 ### 领卡验证
 
-| 入口 | 活动要求验证时的行为 |
+活动是否要求验证由上游决定。活动未启用验证时可直接提交。
+
+| 入口 | 需要验证时的行为 |
 | --- | --- |
-| 网页单张领取 | 点击「领取」后在当前网页完成官方验证，再提交该张卡的领取请求。请保持页面在前台，取消验证会停止本次提交。 |
-| 网页「全部领取」 | 按队列逐张处理，使用服务端的无头浏览器。结果列出已领取、待验证、失败或取消的项目。 |
+| 网页单张领取 | 先由服务端处理。如页面提示「浏览器验证」，请保持领卡页面在前台并完成官方验证。 |
+| 网页「全部领取」 | 按队列处理，遇到人工验证时回到当前页面操作。可跳过当前账号或停止剩余任务。 |
 | 每日定时领取 | 服务端按计划执行并记录结果。需要人工处理的项目可回到领卡中心查看。执行与重启恢复规则见[领卡行为](configuration.md#领卡行为)。 |
 
-活动未启用验证时可直接提交。同一账号的领取串行执行。若请求已发出但响应中断，网关会先核对账号是否已持有该卡。页面提示结果待确认时，请先刷新领取状态。
-
-### 推理模式
-
-在「设置 → 上游安全验证」选择推理策略并保存。运行环境见[依赖与配置](#依赖与配置)。
-
-| `http.captcha.mode` | 行为 |
-| --- | --- |
-| `off`（默认） | 推理不运行验证 SDK |
-| `auto` | 遵循上游 `enabled` 和 `skip_model_request`，明确要求验证时强制取票 |
-| `always` | 场景启用时，每次推理前取票 |
-
-推理验证已启用、票据失效且尚未输出时，在原出口重新验证一次。依赖缺失、超时、资源 HTTP 错误或未知 SDK 拒绝分别返回具体错误；只有[明确的出口故障](#出口故障与切换)才触发节点切换。
-
-开始输出正文、思考或工具调用后，网关会直接返回后续验证错误，避免重放整轮请求。
-
-### 票据预取续期
-
-票据按账号凭据、用途、场景和出口隔离，一张只用于一次业务请求。网关将票据有效期上限设为 90 秒。`ticket_ttl_ms` 默认 75000 毫秒，提交前另留安全余量，设为 0 可关闭预取。
-
-同一隔离范围内出现连续成功验证需求后，按需预取下一张；单次成功不触发后台取票。每池至多保留一张备用票据。预取使用原出口和共享的单个 SDK 槽位，前台等待者优先；失败不重试，不影响已完成的业务结果。
-
-过期、已提交或被拒的票据不再使用；凭据、用途、场景或出口变化后不能沿用旧票据。共享冷却暂停受影响范围的预取，其他票据池独立管理。票据只在内存、请求或进程管道中传递，不写入日志或数据库。
+每份验证票据只能使用一次。页面提示「结果待确认」表示领取请求可能已经送达上游。请先刷新领取状态，核对账号是否已持有该卡，避免重复提交。
 
 ### 依赖与配置
 
-Node.js 18+（含 npm）即可运行 jsdom 验证。安装命令在项目或发行包根目录执行。
+服务端使用 Node.js 18+ 和 Playwright，以无头模式启动 Chromium、Chrome 或 Edge。控制台的「设置 → 上游安全验证 → 领卡与注册」会显示环境检测结果。使用控制台安装 Playwright 驱动时还需要 npm。账号注册另有 [Python 依赖](configuration.md#可选功能与依赖)。
 
-```sh
-npm --prefix captcha_node ci --omit=dev --ignore-scripts
-```
+[`config.example.json`](../config.example.json) 中的 `http.captcha` 支持以下字段。
 
-源码和发行包须保留 `captcha_node/package.json` 与锁文件。
+| 字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `node_path` | `node` | Node.js 可执行文件名或路径 |
+| `playwright_path` | 空字符串 | Playwright 驱动目录，留空自动检测 |
+| `browser_path` | 空字符串 | 浏览器可执行文件路径，留空自动检测 |
+| `timeout_ms` | `30000` | 领卡验证超时，单位为毫秒，范围为 5000–120000。注册任务有独立的超时设置 |
 
-```json
-{
-  "http": {
-    "captcha": {
-      "mode": "auto",
-      "node_path": "node",
-      "jsdom_path": "",
-      "simulate_canvas_webgl": true,
-      "timeout_ms": 30000,
-      "ticket_ttl_ms": 75000
-    }
-  }
-}
-```
-
-`node_path` 指定 Node.js 可执行文件。`jsdom_path` 指向包含 `node_modules/jsdom` 的目录，留空使用 `--root` 下的 `captcha_node`。环境检测查看本地依赖，管理员点击安装按钮后才会安装浏览器组件。
-
-`simulate_canvas_webgl` 只用于 jsdom。服务端浏览器可通过 `http.captcha.browser_path` 指定，Playwright 驱动目录由 `playwright_path` 指定。原生通道支持 Windows 和 Linux，要求完整的 Chromium、Chrome 或 Edge，Linux 下还需要显示环境。macOS 使用 Playwright。网页单张领取使用管理员当前打开控制台的浏览器。
-
-SDK 支持直连及带或不带认证的 HTTP/HTTPS 代理；订阅节点通过 Mihomo 的本机 HTTP 入口接入。
+**从旧版升级**时，可以删除 `http.captcha` 下的 `mode`、`claim_runtime`、`jsdom_path`、`simulate_canvas_webgl`、`ticket_ttl_ms`、`browser_backend`、`browser_headless` 和 `browser_display`。当前版本忽略这些旧配置，也无需安装 jsdom。
 
 ### Docker
 
-`--build-arg CAPTCHA_RUNTIME=1` 会安装 Node.js 和 jsdom，服务端浏览器及其系统依赖需另行准备。订阅代理需要的 Mihomo 可通过 `--build-arg PROXY_RUNTIME=1` 加入镜像。两项默认均为 `0`。
+仓库的 [compose.yaml](../compose.yaml) 默认只将宿主机的 `./data` 挂载到 `/app/data`。若使用文件配置，请先在宿主机创建 `config.json`，将下列挂载合并到原服务中，保留已有的构建、端口和其他设置。
 
-```sh
-docker compose build --build-arg CAPTCHA_RUNTIME=1
-docker compose up -d
+```yaml
+services:
+  zcode2api:
+    volumes:
+      - ./data:/app/data
+      - ./config.json:/app/config.json:ro
 ```
+
+修改挂载后执行 `docker compose up -d` 使变更生效。文件内容在服务启动时读取。控制台保存的同名设置仍然优先，详见[配置方式](configuration.md#配置方式)。
+
+从源码构建镜像时，可在 `docker compose build` 后添加一个或多个 `--build-arg`。以下选项在 [Dockerfile](../Dockerfile) 中均默认为 `0`。
+
+| 构建参数 | 镜像包含的额外组件 |
+| --- | --- |
+| `--build-arg PROXY_RUNTIME=1` | 订阅代理使用的 Mihomo |
+| `--build-arg GRAMMAR_RUNTIME=1` | 用于 [grammar 校验](protocol-compatibility.md#grammar-实际校验)的 Python 虚拟环境和 LLGuidance |
+| `--build-arg CAPTCHA_RUNTIME=1` | 仅安装 Node.js。npm、Playwright、浏览器及浏览器所需的系统库均需另行准备 |
+
+这些构建参数只影响自行构建的镜像。启用 grammar 校验也不会安装账号注册所需的 Python 客户端依赖。
 
 ## 故障排查
 
@@ -154,12 +133,14 @@ docker compose up -d
 | `account_busy` | 网关等待账号槽位超时；检查账号数量、并发占用和排队时长 |
 | `rate_limit_error` / 请求频率受限 | 遵守等待时间和重试窗口，不因此认定代理损坏 |
 | `authentication_error` / `insufficient_quota` | 分别为上游凭据失效、账号额度不足；重新授权或补充可用额度，本次请求可使用其他账号 |
-| `coding_plan_security_verification_required`，或带明确验证提示的 `3007` | 进入 SDK 或人工验证流程；`3007` 需结合提示判断，不一律视为验证码问题 |
+| `coding_plan_security_verification_required`，或带明确验证提示的 `3007` | 上游要求安全验证，请按官方提示处理。单独的 `3007` 也可能表示请求频率受限 |
 | `captcha_ip_rate_limited` / `F010` | SDK 出口访问频率受限，按出口作用域冷却 |
 | `captcha_device_rate_limited` / `F011` | SDK 设备访问频率受限，按设备作用域冷却 |
 | `captcha_expired` / `F019` | 验证票据已失效，需要新票据 |
 | `F008` / `F018` / `captcha_duplicate_result` | 验证票据重复提交，不能复用已提交的结果 |
-| `captcha_jsdom_missing` / `captcha_runtime_error` / `captcha_timeout` | SDK 依赖缺失、运行异常或验证超时；检查 Node.js、jsdom、网络和验证配置 |
+| `captcha_playwright_missing` / `captcha_browser_missing` | 服务端未找到驱动或浏览器，见[依赖与配置](#依赖与配置) |
+| `captcha_browser_launch_failed` / `captcha_browser_timeout` | 浏览器启动失败或准备超时。请检查服务端浏览器路径和系统依赖 |
+| `captcha_runtime_error` / `captcha_timeout` | 验证运行异常或超时，请查看领卡记录中的错误详情 |
 | `first_token_timeout` / `stream_idle_timeout` / `inference_timeout` | 分别为首个有效输出、流式输出空闲、整轮推理超时 |
 | `upstream_content_refusal` | 上游拒绝生成内容。收到 `stop_reason=refusal` 时，调用记录标为失败并保留记录的 Token 用量，请求详情显示 `refusal`。客户端仍可能收到 HTTP 200 |
 | `upstream_usage_missing` / `upstream_usage_zero` | 已收到内容，但上游提供的 Token 用量不完整，或报告的输出 Token 为 0。调用记录保留成功状态并显示对应说明 |
