@@ -4,6 +4,7 @@
   "host": "127.0.0.1",
   "poll_interval_sec": 30,
   "poll_jitter_sec": 0,
+  "usage_log_retention_days": 7,
   "daily_claim_enabled": true,
   "daily_claim_time": "19:02",
   "default_reasoning_level": "low",

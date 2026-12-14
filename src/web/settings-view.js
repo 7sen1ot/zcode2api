@@ -158,11 +158,7 @@ async function pageSettings(main, read) {
       <form id="settings-form" class="settings-form control-comfortable" novalidate>
       ${settingsPanel('update', settingsUpdateMarkup(s.github_update_mirror))}
       ${settingsPanel('log-retention', `<div class="settings-fields">
-        <div class="field-group f">
-          <label for="s-log-retention">调用记录保留天数</label>
-          <input id="s-log-retention" type="number" min="1" step="1" required value="${esc(s.usage_log_retention_days)}" aria-describedby="s-log-retention-hint">
-          <small id="s-log-retention-hint">超过保留期的记录会自动删除，删除后无法恢复。</small>
-        </div>
+        <label class="f" for="s-log-retention">调用记录保留天数<input id="s-log-retention" type="number" min="1" step="1" required value="${esc(s.usage_log_retention_days)}"></label>
       </div>`)}
       ${settingsPanel('template', `
         <div class="settings-fields"><label class="f" for="s-template-mode"><span>模板类型 ${infoTip(`main 使用 ZCode ${s.zcode_fingerprint_version} 的默认提示词。subagent 可勾选要添加的段落。`, '请求模板')}</span><select id="s-template-mode" required><option value="main">main（默认）</option><option value="subagent">subagent</option></select></label></div>
@@ -395,11 +391,13 @@ async function pageSettings(main, read) {
     mihomoButton.disabled = mihomoInstalling || !!info.installed || info.supported === false;
     mihomoButton.textContent = info.installed ? '已检测到' : '安装 Mihomo';
     mihomoNote.textContent = note || (info.unavailable ? '暂时无法检测 Mihomo' : info.installed ? info.path || '' : info.supported === false ? '当前平台需手动安装' : '未找到 Mihomo');
+    mihomoNote.title = !note && info.installed ? info.path || '' : '';
   };
   const showMihomoChecking = () => {
     mihomoButton.disabled = true;
     mihomoButton.textContent = '安装 Mihomo';
     mihomoNote.textContent = '检测中…';
+    mihomoNote.title = '';
   };
   const checkMihomo = async () => {
     clearTimeout(mihomoTimer);
@@ -420,7 +418,11 @@ async function pageSettings(main, read) {
   const nodeSource = () => { const p = outboundValues(); return JSON.stringify([p.source, p.urls, p.subscription_url]); };
   const renderProxyNodes = () => {
     const selected = $('#s-proxy-node').value;
-    $('#s-proxy-nodes').innerHTML = `<label class="proxy-node-option"><input type="radio" name="proxy-node" value="" ${!selected ? 'checked' : ''}><span><strong>自动选择</strong></span></label>` + proxyNodes.map(node => `<label class="proxy-node-option ${node.unavailable || node.blocked ? 'unavailable' : ''}"><input type="radio" name="proxy-node" value="${esc(node.id)}" ${selected === node.id ? 'checked' : ''} ${node.unavailable || node.blocked ? 'disabled' : ''}><span><strong>${esc(node.name)}</strong><small>${esc(node.protocol || 'HTTP / HTTPS')}</small></span>${node.current ? '<span class="proxy-node-badge current">使用中</span>' : node.unavailable ? '<span class="proxy-node-badge">连接故障</span>' : node.blocked ? '<span class="proxy-node-badge">上游拦截</span>' : ''}</label>`).join('');
+    $('#s-proxy-nodes').innerHTML = `<label class="proxy-node-option"><input type="radio" name="proxy-node" value="" ${!selected ? 'checked' : ''}><span><strong>自动选择</strong></span></label>` + proxyNodes.map(node => `<label class="proxy-node-option ${node.unavailable || node.blocked ? 'unavailable' : ''}">
+      <input type="radio" name="proxy-node" value="${esc(node.id)}" ${selected === node.id ? 'checked' : ''} ${node.unavailable || node.blocked ? 'disabled' : ''}>
+      <span><strong>${clippedText(node.name)}</strong><small>${clippedText(node.protocol || 'HTTP / HTTPS')}</small></span>
+      ${node.current ? '<span class="proxy-node-badge current">使用中</span>' : node.unavailable ? '<span class="proxy-node-badge">连接故障</span>' : node.blocked ? '<span class="proxy-node-badge">上游拦截</span>' : ''}
+    </label>`).join('');
     $('#s-proxy-node-count').textContent = proxyNodes.length ? `${proxyNodes.length} 个节点` : '暂无节点';
   };
   const loadProxyNodes = async () => {
@@ -506,7 +508,7 @@ async function pageSettings(main, read) {
       const response = await api('/api/settings/proxy/test', { method: 'POST', body: { outbound_proxy: options } });
       if (tested !== JSON.stringify(outboundValues())) { result.textContent = '配置已修改，请重新检测。'; return; }
       const rows = response.results || [], reachable = rows.filter(row => row.reachable).length;
-      result.innerHTML = `<details class="proxy-test-details"><summary class="disclosure-heading"><strong>检测结果</strong><span>${rows.length} 个节点 · 可达 ${reachable} · 失败 ${rows.length - reachable}</span></summary><div class="proxy-test-body"><ul>${rows.map(row => `<li><strong>${esc(row.name)}</strong><span class="${row.reachable ? 'ok-text' : 'warn-text'}">${esc(row.reachable ? '出口可达' : row.message)}${row.status ? ` · HTTP ${Number(row.status)}` : ''} · ${Number(row.elapsed_ms)} ms</span></li>`).join('')}</ul></div></details>`;
+      result.innerHTML = `<details class="proxy-test-details"><summary class="disclosure-heading"><strong>检测结果</strong><span>${rows.length} 个节点 · 可达 ${reachable} · 失败 ${rows.length - reachable}</span></summary><div class="proxy-test-body"><ul>${rows.map(row => `<li><strong>${clippedText(row.name)}</strong><span class="${row.reachable ? 'ok-text' : 'warn-text'}">${esc(row.reachable ? '出口可达' : row.message)}${row.status ? ` · HTTP ${Number(row.status)}` : ''} · ${Number(row.elapsed_ms)} ms</span></li>`).join('')}</ul></div></details>`;
     } catch (error) { result.textContent = '检测失败：' + error.message; }
     finally { button.disabled = false; btnLoading(button, false); }
   });

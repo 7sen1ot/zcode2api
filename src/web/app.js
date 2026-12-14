@@ -248,11 +248,17 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   if (!localStorage.getItem('z2a_theme')) setTheme('system');
 });
 
+const DEFAULT_ACCOUNT_FILTER = { q: '', status: 'all', sort: 'remaining', page: 1, size: 25 };
+window._accFilter ||= { ...DEFAULT_ACCOUNT_FILTER };
+
 function routeValues() {
   if (currentPage === 'dashboard') return {
     hours: window._dashboardHours && window._dashboardHours !== 'all' ? window._dashboardHours : '',
   };
-  if (currentPage === 'accounts') { const f = window._accFilter || {}; return { q: f.q, status: f.status === 'all' ? '' : f.status, sort: f.sort === 'default' ? '' : f.sort, page: f.page > 1 ? f.page : '', size: f.size && f.size !== 25 ? f.size : '' }; }
+  if (currentPage === 'accounts') {
+    const f = window._accFilter;
+    return { q: f.q, status: f.status === 'all' ? '' : f.status, sort: f.sort === DEFAULT_ACCOUNT_FILTER.sort ? '' : f.sort, page: f.page > 1 ? f.page : '', size: f.size === DEFAULT_ACCOUNT_FILTER.size ? '' : f.size };
+  }
   if (currentPage === 'usage') { const f = window._usageDetail || {}, sort = f.sorts?.[f.tab]; return { hours: window._usageHours || 24, tab: f.tab || 'model', page: f.pages?.[f.tab] || 1, sort: sort?.column, order: sort?.direction }; }
   if (currentPage === 'logs') return Z2ALogs.routeValues();
   if (currentPage === 'settings') return { section: settingsSection };
@@ -273,7 +279,12 @@ function restoreRoute(route) {
   if (currentPage === 'dashboard') {
     window._dashboardHours = valid(q.hours, ['all', '24', '168', '720'], 'all');
   }
-  if (currentPage === 'accounts') window._accFilter = { q: (q.q || '').slice(0, 200), status: valid(q.status, ['active', 'needs_relogin', 'cooldown', 'expired'], 'all'), sort: valid(q.sort, ['remaining', 'expiring'], 'default'), page, size: Number(valid(q.size, ['25', '50', '100'], '25')) };
+  if (currentPage === 'accounts') window._accFilter = {
+    q: (q.q || '').slice(0, 200),
+    status: valid(q.status, ['active', 'needs_relogin', 'cooldown', 'expired'], 'all'),
+    sort: valid(q.sort, ['remaining', 'expiring', 'created'], DEFAULT_ACCOUNT_FILTER.sort),
+    page, size: Number(valid(q.size, ['25', '50', '100'], DEFAULT_ACCOUNT_FILTER.size)),
+  };
   if (currentPage === 'usage') { window._usageHours = Number(valid(q.hours, ['24', '168', '720'], '24')); const tab = valid(q.tab, ['model', 'key', 'account', 'status'], 'model'); window._usageDetail = { tab, pages: { [tab]: page }, sorts: { [tab]: { column: /^[0-4]$/.test(q.sort) ? Number(q.sort) : 1, direction: valid(q.order, ['asc', 'desc'], 'desc') } } }; }
   if (currentPage === 'logs') Z2ALogs.restoreRoute(q);
 }
@@ -469,7 +480,7 @@ window.visualViewport?.addEventListener('resize', closeFloatingPanels);
 
 function modal(title, contentEl, onClose, options = {}) {
   const bg = h('<div class="modal-bg"></div>');
-  const box = h(`<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1"><div class="modal-header"><h2>${esc(title)}</h2><button type="button" class="modal-close" aria-label="关闭弹窗">×</button></div><div class="modal-body"></div></div>`);
+  const box = h(`<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}" tabindex="-1"><div class="modal-header"><h2 class="text-clip" title="${esc(title)}">${esc(title)}</h2><button type="button" class="modal-close" aria-label="关闭弹窗">×</button></div><div class="modal-body"></div></div>`);
   $('.modal-body', box).appendChild(contentEl);
   const trigger = document.activeElement;
   let closing = false;
@@ -533,6 +544,11 @@ function pagehead(title, actionsHtml = '') {
     <h1 class="tt">${esc(title)}</h1>
     ${actionsHtml ? `<div class="acts">${actionsHtml}</div>` : ''}
   </div>`;
+}
+
+function clippedText(value, className = '') {
+  const text = esc(value);
+  return `<span class="text-clip${className ? ' ' + esc(className) : ''}" title="${text}">${text}</span>`;
 }
 
 let hintSequence = 0;
@@ -611,7 +627,7 @@ function quotaMeter(used, limit, display = fmtInt(used)) {
 
 function statcard(label, value, { tone = 'neutral', hint = '', icon: ic = '', ratio = null } = {}) {
   return `<div class="statcard${ratio !== null ? ' statcard-ratio' : ''}">
-    <div class="head"><span class="t">${esc(label)}</span>${ic ? `<span class="ico tone-${tone}">${icon(ic, 13)}</span>` : ''}</div>
+    <div class="head">${clippedText(label, 't')}${ic ? `<span class="ico tone-${tone}">${icon(ic, 13)}</span>` : ''}</div>
     <div class="stat-value-row"><div class="stat tone-${tone}">${value}</div>${ratio !== null ? `<svg class="metric-ring" viewBox="0 0 48 48" aria-hidden="true"><circle class="metric-ring-track" cx="24" cy="24" r="19"/><circle class="metric-ring-value${ratio > 0 ? '' : ' is-empty'}" cx="24" cy="24" r="19" pathLength="100" stroke-dasharray="${Math.max(0, Math.min(100, ratio))} 100"/></svg>` : ''}</div>
     ${hint ? `<div class="d" title="${esc(hint)}">${esc(hint)}</div>` : ''}
   </div>`;
@@ -669,7 +685,7 @@ function dashboardBalance({ totalRemaining, remainingByModel = {} }) {
       <div class="stat" title="${esc(fmtInt(totalRemaining))} Token">${fmtQuota(totalRemaining)}<small> Token</small></div>
     </div>
     ${models.length ? `<dl class="model-balances" aria-label="各模型剩余额度（Token）">
-      ${models.map(([model, amount]) => `<div><dt>${esc(model)}</dt><dd title="${esc(fmtInt(amount))} Token">${fmtQuota(amount)}</dd></div>`).join('')}
+      ${models.map(([model, amount]) => `<div><dt>${clippedText(model)}</dt><dd title="${esc(fmtInt(amount))} Token">${fmtQuota(amount)}</dd></div>`).join('')}
     </dl>` : ''}
   </div>`;
 }
@@ -720,12 +736,11 @@ async function pageDashboard(main, read) {
     render({ swap: true });
   });
   main.querySelectorAll('[data-open-page]').forEach(button => button.addEventListener('click', () => {
-    if (button.dataset.openPage === 'accounts') window._accFilter = { q: '', status: 'all', sort: 'default' };
+    if (button.dataset.openPage === 'accounts') window._accFilter = { ...DEFAULT_ACCOUNT_FILTER };
     navigateTo(button.dataset.openPage);
   }));
 }
 
-window._accFilter = window._accFilter || { q: '', status: 'all', sort: 'default' };
 const ACC_STATUS = { active: '可用', cooldown: '冷却中', needs_relogin: '需授权', unverified: '待验证', web_only: '仅网页', expired: '已过期', disabled: '已停用' };
 
 function filterAccounts(accounts, groups, filter) {
@@ -775,7 +790,7 @@ async function pageAccounts(main, read) {
   </section>
   <div class="management-toolbar">
     <div class="searchbox">${icon('search', 14)}<input id="acc-q" aria-label="搜索账号" placeholder="搜索账号、ID、模型或分组" value="${esc(f.q)}"></div>
-    <select id="acc-sort" class="round" aria-label="账号排序"><option value="default">默认顺序</option><option value="remaining">可用额度优先</option><option value="expiring">最近到期优先</option></select>
+    <select id="acc-sort" class="round" aria-label="账号排序"><option value="remaining">可用额度优先</option><option value="expiring">最近到期优先</option><option value="created">添加顺序</option></select>
     <span id="acc-match-count" class="result-count" aria-live="polite"></span>
   </div>
   <nav class="status-pills account-filters" id="acc-status" aria-label="按账号状态筛选">${pill('all', '全部')}${pill('active', '可用')}${pill('needs_relogin', '需处理')}${pill('cooldown', '冷却中')}${pill('expired', '已过期')}</nav>
@@ -786,7 +801,7 @@ async function pageAccounts(main, read) {
   $('#accounts-export').addEventListener('click', () => exportAccountsModal(accounts, filterAccounts(accounts, gmap, f)));
   $('#accounts-refresh').addEventListener('click', () => render({ swap: true }));
   $('#acc-q').addEventListener('input', (e) => { f.q = e.target.value; f.page = 1; renderAccTable(); syncRoute(); });
-  $('#acc-sort').value = f.sort || 'default';
+  $('#acc-sort').value = f.sort;
   $('#acc-sort').addEventListener('change', (e) => { f.sort = e.target.value; f.page = 1; renderAccTable(); syncRoute(); });
   $('#acc-status').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-st]');
@@ -806,7 +821,7 @@ async function pageAccounts(main, read) {
     const tbl = $('#acc-table');
     if (!list.length) { f.page = 1; tbl.innerHTML = `<div class="management-empty">${icon('users', 24)}<h2>${accounts.length ? '没有匹配的账号' : '暂无账号'}</h2></div>`; return; }
 
-    const page = UI.paginate(list, f.page, f.size || 25);
+    const page = UI.paginate(list, f.page, f.size);
     f.page = page.page;
     tbl.innerHTML = `<div class="tablecard account-table compact-account-table" tabindex="0" role="region" aria-label="账号管理横向列表"><table><colgroup><col class="account-name-col"><col style="width:95px"><col style="width:150px"><col style="width:115px"><col style="width:145px"><col style="width:100px"><col style="width:160px"></colgroup><thead>
       <tr><th scope="col">账号</th><th scope="col">状态</th><th scope="col"><span class="cell-grid account-row-quota"><span>可用额度</span><span class="table-hint">Token</span></span></th><th scope="col" class="align-right" title="来自上游余额快照差额，可能包含外部客户端请求">24 小时消耗</th><th scope="col">最近到期</th><th scope="col">分组</th><th scope="col" class="align-right">操作</th></tr></thead><tbody>
@@ -870,7 +885,7 @@ function exportAccountsModal(accounts, filtered) {
   const hasFilter = filtered.length !== accounts.length;
   const form = h(`<form class="dialog-form">
     <label class="dialog-field">导出范围<select name="scope"><option value="all">全部账号（${accounts.length}）</option>${hasFilter ? `<option value="filtered" ${filtered.length ? '' : 'disabled'}>当前筛选（${filtered.length}）</option>` : ''}</select></label>
-    <p class="inline-notice transfer-notice">文件包含明文登录凭据，持有文件的人可使用这些账号。请妥善保管，勿公开分享。</p>
+    <p class="inline-notice transfer-notice">导出文件含明文登录凭据，请勿分享。</p>
     <p class="dialog-error error" role="alert"></p>
     <div class="modal-actions"><button type="button" class="btn" data-cancel>取消</button><button type="submit" class="btn primary">${icon('export', 14)}导出 JSON</button></div>
   </form>`);
@@ -923,7 +938,7 @@ function importAccountsModal(groups) {
     dialog.close();
     toast(`已导入 ${result.imported}${result.skipped ? `，跳过 ${result.skipped}` : ''}`, 'ok');
     if (result.imported && currentPage === 'accounts') {
-      window._accFilter = { q: '', status: 'all', sort: 'default', page: 1, size: window._accFilter?.size || 25 };
+      window._accFilter = { ...DEFAULT_ACCOUNT_FILTER, size: window._accFilter.size };
       syncRoute();
       render({ swap: true }).catch(() => toast('已导入，请刷新', 'err'));
     }
@@ -1203,7 +1218,7 @@ function startOauthWatcher() {
 async function viewAccount(id) {
   const accounts = window._accCache || await api('/api/accounts');
   const account = accounts.find(item => item.id === id);
-  window._accFilter = { q: account?.customer_id == null ? '' : String(account.customer_id), status: 'all', sort: 'default' };
+  window._accFilter = { ...DEFAULT_ACCOUNT_FILTER, q: account?.customer_id == null ? '' : String(account.customer_id) };
   if (currentPage === 'accounts') { syncRoute(); await render(); }
   else if (!await navigateTo('accounts')) return;
   const row = document.querySelector(`#acc-table tr[data-acc-id="${CSS.escape(id)}"]`);
@@ -1245,7 +1260,7 @@ async function pageUsage(main, read) {
     ${statcard('请求数', fmtInt(requests), { tone: 'neutral', icon: 'activity' })}
     ${statcard('成功率', requests ? `${(success / requests * 100).toFixed(1)}%` : '—', { tone: 'success', icon: 'shield', hint: `${fmtInt(success)} 次成功` })}
     ${statcard('Token 用量', fmtInt(input + output), { tone: 'neutral', icon: 'zap', hint: `输入 ${fmtInt(input)} · 输出 ${fmtInt(output)}` })}
-    ${statcard('首 Token 时间 P50 / P95', s.ttft ? `${fmtInt(s.ttft.p50)}<small> / ${fmtInt(s.ttft.p95)} ms</small>` : '—', { icon: 'timer', hint: '仅统计成功请求' })}
+    ${statcard('首 Token 时间 P50 / P95', s.ttft ? `${fmtInt(s.ttft.p50)}<small> / ${fmtInt(s.ttft.p95)} ms</small>` : '—', { icon: 'timer' })}
   </div></section>
   <section id="usage-chart" class="combo-chart-card"></section>
   <section><h2>${icon('layers', 15)} 用量明细</h2><div id="usage-detail"></div></section>`;
@@ -1267,7 +1282,7 @@ async function pageUsage(main, read) {
       button.tabIndex = selected ? 0 : -1;
     });
     detail.querySelector('.usage-panel').outerHTML = `<div class="usage-panel" role="tabpanel" id="usage-detail-panel" aria-labelledby="usage-tab-${tab}">
-        ${rows.length ? `<div class="tablecard"><table class="table-metrics"><thead><tr>${current.columns.map((col, index) => `<th scope="col" aria-sort="${sort.column === index ? sort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}"><button type="button" class="table-sort" data-usage-sort="${index}" data-direction="${sort.column === index ? sort.direction : ''}">${esc(col)}<span aria-hidden="true"></span></button></th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map((cell, index) => `<td${index === row.length - 1 && tab !== 'status' ? ' class="mono"' : ''}>${index ? fmtInt(cell) : esc(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p class="usage-empty">所选分类暂无数据</p>'}
+        ${rows.length ? `<div class="tablecard"><table class="table-metrics"><thead><tr>${current.columns.map((col, index) => `<th scope="col" aria-sort="${sort.column === index ? sort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}"><button type="button" class="table-sort" data-usage-sort="${index}" data-direction="${sort.column === index ? sort.direction : ''}">${esc(col)}<span aria-hidden="true"></span></button></th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map((cell, index) => `<td${index === row.length - 1 && tab !== 'status' ? ' class="mono"' : ''}>${index ? fmtInt(cell) : clippedText(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p class="usage-empty">所选分类暂无数据</p>'}
         ${pageCount > 1 ? `<nav class="pager usage-pager" aria-label="用量明细分页"><button type="button" data-usage-page="prev" aria-label="上一页" ${page === 1 ? 'disabled' : ''}>‹</button>${UI.pageNumberButtons(page, pageCount, 'data-usage-page')}<button type="button" data-usage-page="next" aria-label="下一页" ${page === pageCount ? 'disabled' : ''}>›</button><span class="pinfo">共 ${fmtInt(total)} 条</span></nav>` : ''}
       </div>`;
     enhanceTables(detail);
@@ -1319,10 +1334,11 @@ async function pageUsage(main, read) {
   $('#usage-refresh').addEventListener('click', () => render());
 }
 
-function showKeySecret(title, secret, notice = '请复制并妥善保存完整密钥。') {
+function showKeySecret(title, secret, notice) {
   keySecretDialog?.close();
   const result = h(`<div class="secret-result">
-    <p class="dialog-intro">${esc(notice)}</p><pre class="log" tabindex="0" aria-label="完整 API 密钥"></pre>
+    ${notice ? `<p class="dialog-intro">${esc(notice)}</p>` : ''}
+    <pre class="log" tabindex="0" aria-label="完整 API 密钥"></pre>
     <div class="modal-actions"><button type="button" class="btn primary" data-copy>复制密钥</button></div>
   </div>`);
   const value = $('pre', result);
@@ -1363,7 +1379,7 @@ function bindKeyGroupChain(form, initial, groups) {
       const problem = !group ? '分组已失效' : chain.indexOf(id) !== index ? '重复引用' : '';
       const name = group?.name || String(id ?? '');
       const action = (value, label, disabled) => `<button type="button" class="btn" data-chain-action="${value}" data-index="${index}" aria-label="${esc(label + ' ' + name)}" ${disabled ? 'disabled' : ''}>${label}</button>`;
-      return `<li><span>${esc(name)}${problem ? ` <span class="warn-text">${problem}</span>` : Number(group.enabled) === 1 ? '' : '（已停用）'}</span>
+      return `<li><span class="key-chain-label">${clippedText(name)}${problem ? `<span class="warn-text">${problem}</span>` : Number(group.enabled) === 1 ? '' : '（已停用）'}</span>
         <div class="cell-inline cell-actions">${action('up', '上移', index === 0)}${action('down', '下移', index === chain.length - 1)}${action('remove', '移除')}</div></li>`;
     }).join('');
     select.innerHTML = `<option value="">选择要加入的分组</option>${groups.filter(group => !chain.includes(group.id)).map(group =>
@@ -1483,7 +1499,7 @@ function openKeyForm(groups, key) {
 function offerKeyRotation(key, message, token) {
   const form = h(`<form class="dialog-form">
     <p class="dialog-intro">${esc(message)}</p>
-    <p class="dialog-intro">确认轮换后，旧密钥立即失效。请将所有客户端切换到新密钥，原有配置和已用 Token 会保留。</p>
+    <p class="dialog-intro">轮换后旧密钥立即失效，配置和已用额度保留。</p>
     <p class="dialog-error error" role="alert"></p>
     <div class="modal-actions"><button type="button" class="btn" data-cancel>取消</button><button type="submit" class="btn danger-solid">轮换密钥</button></div>
   </form>`);
@@ -1494,7 +1510,7 @@ function offerKeyRotation(key, message, token) {
     return api(`/api/keys/${encodeURIComponent(key.id)}/rotate`, {
       token, method: 'POST', body: { key_tail: key.key_tail }, cache: 'no-store',
     });
-  }, result => finishKeyChange(dialog, '密钥已轮换', result.secret, token, '请保存新密钥，并更新客户端配置。'));
+  }, result => finishKeyChange(dialog, '密钥已轮换', result.secret, token, '请更新客户端使用的密钥。'));
 }
 
 async function copyKey(key, button) {
@@ -1522,16 +1538,19 @@ async function pageKeys(main, read) {
     `<button class="btn primary" id="add-key">${icon('plus', 14)}新建密钥</button>`)}
   <div class="gateway-integration"><div class="copy-field"><code>http://127.0.0.1:${RUNTIME?.gateway_port || 6780}/v1</code><button type="button" class="btn" id="copy-gw" aria-label="复制网关地址" title="复制网关地址">${icon('copy', 15)}复制</button></div>${infoTip('使用 Authorization: Bearer <密钥>。OpenAI 请求路径为 /v1/chat/completions，Anthropic 为 /v1/messages。', '网关接入')}</div>
   <section style="animation-delay:50ms"><div id="key-table" class="fade-up"></div></section>`;
-  $('#key-table').innerHTML = keys.length ? `<div class="tablecard"><table>
+  $('#key-table').innerHTML = keys.length ? `<div class="tablecard" tabindex="0" role="region" aria-label="API 密钥列表"><table>
     <tr><th>名称</th><th>尾号</th><th class="align-right">配额</th><th class="align-right">已用</th><th>分组链</th><th>默认档位</th><th>白名单</th><th>状态</th><th class="align-right">操作</th></tr>
     ${keys.map((k) => `<tr>
-      <td><b style="font-size:var(--font-size-dense)">${esc(k.name)}</b><br><span class="muted" style="font-size:var(--font-size-micro)">${fmtTime(k.created_at)}</span></td>
+      <td><b>${clippedText(k.name)}</b><span class="muted" style="font-size:var(--font-size-micro)">${fmtTime(k.created_at)}</span></td>
       <td class="mono">…${esc(k.key_tail)}</td>
       <td class="mono align-right">${k.quota_limit === null ? '不限' : fmtInt(k.quota_limit)}</td>
       <td class="mono align-right">${quotaMeter(k.used_units, k.quota_limit)}</td>
-      <td style="font-size:var(--font-size-caption)">${esc(k.group_order ? groupChainLabel(k.group_order, groupsById) : '默认链')}</td>
+      <td style="font-size:var(--font-size-caption)">${clippedText(k.group_order ? groupChainLabel(k.group_order, groupsById) : '默认链')}</td>
       <td>${k.default_level ? `<span class="badge">${esc(({ low: '低', high: '高', max: '最高' })[k.default_level] || k.default_level)}</span>` : '<span class="muted">跟随全局</span>'}</td>
-      <td style="font-size:var(--font-size-micro)">${k.model_whitelist.length ? k.model_whitelist.map((m) => `<span class="badge sm">${esc(m)}</span>`).join(' ') : '全部模型'}${k.ip_whitelist.length ? '<br>IP: ' + esc(k.ip_whitelist.join(',')) : ''}</td>
+      <td style="font-size:var(--font-size-micro)">
+        ${k.model_whitelist.length ? `<span class="text-clip" title="${esc(k.model_whitelist.join(', '))}">${k.model_whitelist.map(m => `<span class="badge sm">${esc(m)}</span>`).join(' ')}</span>` : '全部模型'}
+        ${k.ip_whitelist.length ? clippedText('IP: ' + k.ip_whitelist.join(', ')) : ''}
+      </td>
       <td>${k.enabled ? '<span class="ok-text">● 启用</span>' : '<span class="muted">禁用</span>'}</td>
       <td class="align-right"><div class="cell-inline cell-actions key-actions"><button type="button" class="btn" data-key-action="copy" data-id="${esc(k.id)}">复制密钥</button><button type="button" class="btn" data-key-action="edit" data-id="${esc(k.id)}">编辑</button><button type="button" class="btn danger" data-key-action="delete" data-id="${esc(k.id)}">删除</button></div></td></tr>`).join('')}
   </table></div>` : '<div class="empty">还没有密钥。</div>';
@@ -1660,8 +1679,10 @@ async function openGroupAccounts(id) {
       const name = account.label || account.customer_id || account.id;
       const current = member ? '已在本组' : account.group_id ? names.get(account.group_id) || '分组已失效' : '待分组';
       const identity = account.customer_id || account.id;
-      return `<li><div class="group-member-name"><strong>${esc(name)}</strong><span class="muted">${esc(ACCOUNT_FAMILY_LABELS[account.family] || account.family)} · ${esc(account.status === 'active' ? '活跃' : ACC_STATUS[account.status] || account.status)}</span>${name !== identity ? `<span class="mono">${esc(identity)}</span>` : ''}</div>
-        <div class="group-member-status"><span>${esc(current)}</span>${compatible ? '' : '<span class="warn-text">类型不符</span>'}</div>
+      const status = account.status === 'active' ? '活跃' : ACC_STATUS[account.status] || account.status;
+      const family = ACCOUNT_FAMILY_LABELS[account.family] || account.family;
+      return `<li><div class="group-member-name"><strong>${clippedText(name)}</strong>${clippedText([family, status].filter(Boolean).join(' · '), 'muted')}${name !== identity ? clippedText(identity, 'mono') : ''}</div>
+        <div class="group-member-status">${clippedText(current)}${compatible ? '' : '<span class="warn-text">类型不符</span>'}</div>
         <div class="cell-inline cell-actions"><button type="button" class="btn" data-member="${esc(account.id)}" aria-label="${esc((member ? '移出 ' : '加入 ') + name)}" ${member || compatible ? '' : 'disabled'}>${member ? '移出' : account.group_id ? '移入' : '加入'}</button></div></li>`;
     }).join('')}</ul>${filtered.length > 10 ? accountPagerMarkup(page, [10, 25, 50]) : ''}`;
     enhanceSelects(list);
@@ -1721,12 +1742,12 @@ async function pageGroups(main, read) {
   main.innerHTML = `
   ${pagehead('分组调度链',
     `<button type="button" class="btn" id="refresh-groups">${icon('refresh', 14)}刷新</button><button type="button" class="btn primary" id="add-group">${icon('plus', 14)}新建分组</button>`)}
-  <div class="group-default-chain"><span class="muted">默认链</span><strong>${esc(groupChainLabel(defaultChain, byId))}</strong></div>
+  <div class="group-default-chain"><span class="muted">默认链</span><strong>${clippedText(groupChainLabel(defaultChain, byId))}</strong></div>
   <section id="group-list" style="animation-delay:50ms">
   ${groups.length ? `<div class="tablecard group-table fade-up" tabindex="0" role="region" aria-label="分组列表"><table>
     <thead><tr><th scope="col">名称</th><th scope="col">角色</th><th scope="col">账号类型</th><th scope="col">组内策略</th><th scope="col" class="align-right">活跃 / 关联</th><th scope="col" class="align-right">操作</th></tr></thead>
     <tbody>
-    ${groups.map((g) => `<tr><td><div class="cell-name">${avatarMarkup(g.name, g.id)}<span class="nm"><b>${esc(g.name)}</b></span></div></td>
+    ${groups.map((g) => `<tr><td><div class="cell-name">${avatarMarkup(g.name, g.id)}<span class="nm"><b title="${esc(g.name)}">${esc(g.name)}</b></span></div></td>
       <td><span class="badge ${Number(g.enabled) === 1 && g.role === 'primary' ? 'active' : ''}">${esc(GROUP_ROLE_LABELS[g.role] || g.role)}</span>${Number(g.enabled) === 1 ? '' : '<span class="group-row-meta muted">已停用</span>'}</td>
       <td>${esc(ACCOUNT_FAMILY_LABELS[g.family_filter] || g.family_filter || '全部类型')}</td>
       <td>${esc(policyLabel(g.policy))}${g.policy === 'expiring_first' ? `<span class="group-row-meta muted">${fmtInt(g.urgent_window_min || 180)} 分钟</span>` : ''}</td>
@@ -1764,7 +1785,7 @@ async function pageGroups(main, read) {
 }
 
 async function pageLogs(main, read, options = {}) {
-  await Z2ALogs.render(main, { api: read, esc, icon, pagehead, fmtTime, fmtCompactTime, fmtInt, rerender: () => render({ swap: true }) }, options);
+  await Z2ALogs.render(main, { api: read, esc, clipped: clippedText, icon, pagehead, fmtTime, fmtCompactTime, fmtInt, rerender: () => render({ swap: true }) }, options);
 }
 async function boot() {
   if (!TOKEN) return showLogin();

@@ -51,7 +51,9 @@ function enhanceSelects(root) {
         item.setAttribute('role', 'option'); item.setAttribute('aria-selected', String(index === select.selectedIndex));
         if (disabled(option)) item.setAttribute('aria-disabled', 'true');
         item.classList.toggle('is-active', index === active);
-        const text = document.createElement('span'); text.textContent = option.textContent; item.append(text);
+        const text = document.createElement('span');
+        text.className = 'text-clip'; text.textContent = option.textContent; text.title = option.textContent;
+        item.append(text);
         if (index === select.selectedIndex) item.insertAdjacentHTML('beforeend', '<span class="select-check" aria-hidden="true">✓</span>');
         items.set(index, item); list.append(item);
       }
@@ -78,6 +80,7 @@ function enhanceSelects(root) {
       if (searchable) { panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', label); }
       else { panel.removeAttribute('role'); panel.removeAttribute('aria-label'); }
       trigger.disabled = select.matches(':disabled'); value.textContent = select.selectedOptions[0]?.textContent || '请选择';
+      value.title = value.textContent;
       for (const name of ['aria-labelledby', 'aria-describedby', 'aria-invalid']) {
         if (select.hasAttribute(name)) trigger.setAttribute(name, select.getAttribute(name));
         else trigger.removeAttribute(name);

@@ -18,7 +18,7 @@ const (
 	InferenceDriver              = "http"
 	AccountOperationConcurrency  = 3
 	DefaultBalancePollInterval   = 30
-	DefaultUsageLogRetentionDays = 30
+	DefaultUsageLogRetentionDays = 7
 	DefaultZCodeAppVersion       = "4.2.0"
 )
 

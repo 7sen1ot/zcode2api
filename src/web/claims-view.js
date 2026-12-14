@@ -14,7 +14,7 @@ const claimDay = (at = Date.now()) => new Date(Number(at) + 8 * 3600000).toISOSt
 let claimResults = { day: '', items: new Map() };
 const claimPhaseLabels = {
   queued: '等待领取…',
-  automatic: '自动验证与领取…',
+  automatic: '验证并领取…',
   config: '读取配置…',
   waiting: '等待验证…',
   preparing: '准备验证…',
@@ -237,10 +237,15 @@ function claimAccountMarkup(preview, account = {}) {
   return claimablePlans(preview).map(plan => {
     const name = account.platform_name || account.label || '当前账号';
     const details = preview.stale ? `显示上次有效结果。${preview.error || ''}` : '';
+    const grants = plan.entitlements || [];
+    const items = grants.map(grant => `<div>
+      <strong title="${esc(fmtInt(grant.grant_units))} ${esc(grant.unit_type || 'Token')}">${fmtQuota(grant.grant_units)}<small> ${esc(grant.unit_type || 'Token')}</small></strong>
+      ${clippedText(grant.show_name || grant.meter || '')}
+    </div>`).join('');
     return `<div class="daily-claim-row${preview.stale ? ' query-stale' : ''}">
     ${accountNameMarkup({ ...account, id: preview.account_id }, 'claim-account')}
     <div class="daily-claim-status"><p class="daily-claim-feedback" role="status"></p>${details ? infoTip(details, '查询状态') : ''}</div>
-    <div class="daily-claim-grants">${(plan.entitlements || []).map(entitlement => `<div><strong title="${esc(fmtInt(entitlement.grant_units))} ${esc(entitlement.unit_type || 'Token')}">${fmtQuota(entitlement.grant_units)}<small> ${esc(entitlement.unit_type || 'Token')}</small></strong><span title="${esc(entitlement.show_name || entitlement.meter || '')}">${esc(entitlement.show_name || entitlement.meter || '')}</span></div>`).join('')}</div>
+    <div class="daily-claim-grants">${grants.length > 1 ? `<details><summary class="disclosure-link">${grants.length} 项额度</summary>${items}</details>` : items}</div>
     <div class="daily-claim-action"><button type="button" class="btn" data-claim-skip aria-label="取消 ${esc(name)} 的验证" hidden>取消验证</button><button type="button" class="btn primary" data-claim="${esc(preview.account_id)}" data-plan="${esc(plan.plan_id)}" aria-label="领取 ${esc(name)} 的每日免费 Token">领取</button></div>
   </div>`;
   }).join('');
@@ -533,7 +538,7 @@ function pageClaims(main) {
       const failed = previews.filter(preview => preview.error).length;
       const time = discovery.checked_at ? new Date(discovery.checked_at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
       $('#claims-update', main).textContent = failed && failed === previews.length ? '查询未完成'
-        : discovery.cached ? time ? `上次更新 ${time}` : '未刷新 · 点击刷新查询'
+        : discovery.cached ? time ? `上次更新 ${time}` : '尚未刷新'
         : `${failed ? '部分更新' : '更新于'} ${time}`;
     } catch (error) {
       if (current()) {

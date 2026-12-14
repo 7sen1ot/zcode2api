@@ -84,7 +84,7 @@ globalThis.Z2ALogs = (() => {
 
   async function render(main, helpers, options = {}) {
     if (options.live && !canAutoRefresh(main)) return;
-    const { api, esc, icon, pagehead, fmtTime, fmtCompactTime, fmtInt, rerender } = helpers;
+    const { api, esc, clipped, icon, pagehead, fmtTime, fmtCompactTime, fmtInt, rerender } = helpers;
     const url = queryFor(options.live);
     const previousPanel = main.querySelector('#log-panel');
     const active = main.ownerDocument.activeElement;
@@ -127,10 +127,6 @@ globalThis.Z2ALogs = (() => {
     const pager = pages > 1 ? `<nav class="pager usage-pager" aria-label="调用记录分页"><span class="pinfo">${fmtInt(start)}–${fmtInt(end)} / ${fmtInt(total)} 条</span><button type="button" data-pg="1" aria-label="首页" ${page === 1 ? 'disabled' : ''}>«</button><button type="button" data-pg="${page - 1}" aria-label="上一页" ${page === 1 ? 'disabled' : ''}>‹</button>${Z2AUI.pageNumberButtons(page, pages, 'data-pg')}<button type="button" data-pg="${page + 1}" aria-label="下一页" ${page === pages ? 'disabled' : ''}>›</button><button type="button" data-pg="${pages}" aria-label="末页" ${page === pages ? 'disabled' : ''}>»</button><form id="log-page-jump"><input name="page" type="number" min="1" max="${pages}" value="${page}" required aria-label="跳转页码"><button class="btn" type="submit">跳转</button></form></nav>` : '';
     const strip = `<div class="overview-strip logs-strip"><div><span>匹配调用</span><strong>${fmtInt(total)}</strong></div><div><span>成功 / 忙碌</span><strong>${fmtInt(summary.success)}<small> / ${fmtInt(summary.busy)}</small></strong></div><div><span>失败 / 已取消</span><strong>${fmtInt(summary.failed)}<small> / ${fmtInt(summary.canceled)}</small></strong></div><div><span>首 Token 时间 P50</span><strong>${summary.p50 == null ? '—' : fmtInt(summary.p50) + '<small> ms</small>'}</strong></div><div><span>Token 消耗</span><strong>${fmtInt(summary.tokens)}</strong></div></div>`;
     const errorMessages = rows.map(errorText);
-    const clipped = (value, className = 'log-cell-clip') => {
-      const text = esc(value);
-      return `<span class="${className}" title="${text}">${text}</span>`;
-    };
     const cacheRate = row => {
       const rate = Z2ACacheDetails.hitRate(row);
       return rate == null ? '—' : rate.toFixed(1) + '%';
