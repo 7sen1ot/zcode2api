@@ -13,8 +13,9 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
 	"zcode2api/internal/server"
-	"zcode2api/internal/server/update"
+	"zcode2api/internal/update"
 )
 
 //go:embed src/web/*

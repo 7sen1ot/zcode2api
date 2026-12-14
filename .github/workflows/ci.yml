@@ -41,7 +41,7 @@ jobs:
         shell: bash
         run: |
           shopt -s globstar nullglob
-          for file in src/web/*.js internal/server/**/*.cjs scripts/*.cjs; do
+          for file in src/web/*.js internal/**/*.cjs scripts/*.cjs; do
             node --check "$file"
           done
       - name: Build executable

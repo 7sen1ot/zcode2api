@@ -3,10 +3,44 @@ package server
 import (
 	"context"
 	"strings"
-	"zcode2api/internal/server/fault"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
+
+	accountdata "zcode2api/internal/account"
+	"zcode2api/internal/fault"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
 )
+
+type claimLogEntry struct {
+	accountID, planID, trigger string
+	ok                         bool
+	code                       any
+	message                    string
+	plan, detail               shared.M
+}
+
+// Commit a definitive result and remove its submission marker together.
+// A diagnostic or an uncertain outcome must leave any pending claim intact.
+func (a *App) recordClaim(entry claimLogEntry, resolvePending bool) error {
+	const insert = `INSERT INTO claim_log(account_id,ts,plan_id,ok,code,message,user_plan_id,ends_at,trigger,error_detail)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`
+	args := []any{entry.accountID, shared.NowMS(), entry.planID, shared.Integer(entry.ok), entry.code, entry.message,
+		entry.plan["user_plan_id"], accountdata.SecondsMS(entry.plan["ends_at"]), entry.trigger, shared.JSON(entry.detail)}
+	if !resolvePending {
+		return a.exec(insert, args...)
+	}
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(insert, args...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM settings WHERE k=?", pendingClaimKey(entry.accountID, entry.planID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 // Browser diagnostics are client observations, kept separate from server facts.
 // Copy only measurements; never accept tickets, cookies or arbitrary SDK payloads.
@@ -32,7 +66,7 @@ func claimBrowserDiagnostics(value any) shared.M {
 
 func claimLogDetail(detail, diagnostic shared.M) shared.M {
 	out := shared.Clone(detail)
-	shared.CopyFields(out, diagnostic, "batch_id", "verification_mode", "stage", "failure_stage", "sdk_stage", "claim_request_sent", "claim_request_started", "sdk_attempted", "sdk_executed", "sdk_initialized", "ticket_attached", "browser_ticket", "runtime", "sdk_error", "sdk_error_code", "verify_code", "sdk_http_status", "sdk_load_ms", "sdk_init_ms", "sdk_ready_wait_ms", "sdk_prepared_age_ms", "sdk_verify_ms", "request_id", "browser_version", "browser_visibility", "session_reused", "browser_backend", "browser_headless", "browser_webdriver", "browser_origin", "browser_launch_reason", "fallback_code", "browser_verification", "proxy_exit_hash", "proxy_node")
+	shared.CopyFields(out, diagnostic, "batch_id", "verification_mode", "stage", "failure_stage", "sdk_stage", "claim_request_sent", "claim_request_started", "sdk_attempted", "sdk_executed", "sdk_initialized", "ticket_attached", "browser_ticket", "runtime", "sdk_error", "sdk_error_code", "verify_code", "sdk_http_status", "sdk_load_ms", "sdk_init_ms", "sdk_ready_wait_ms", "sdk_prepared_age_ms", "sdk_verify_ms", "request_id", "browser_version", "browser_visibility", "session_reused", "browser_backend", "browser_headless", "browser_webdriver", "browser_origin", "browser_launch_reason", "fallback_code", "browser_verification", "proxy_exit_hash", "proxy_node", "slider_attempts", "slider_distance")
 	if status := shared.Integer(diagnostic["http_status"]); status > 0 {
 		out["http_status"] = status
 	}
@@ -92,7 +126,7 @@ func (a *App) logBrowserClaimVerification(session *claimCaptchaSession, body sha
 	}
 	diagnostic := shared.M{"stage": "browser_verification", "verification_mode": "browser", "claim_request_sent": false, "browser_ticket": false,
 		"started_at": session.expires.Add(-claimCaptchaSessionTTL).UnixMilli(), "browser_verification": claimBrowserDiagnostics(body["verification_diagnostics"])}
-	if batchID := shared.Str(body["batch_id"]); routing.HexIDPattern.MatchString(batchID) {
+	if batchID := shared.Str(body["batch_id"]); shared.HexIDPattern.MatchString(batchID) {
 		diagnostic["batch_id"] = batchID
 	}
 	ctx := routing.PinnedProxyContext(a.ctx, session.proxyURL)
@@ -101,5 +135,6 @@ func (a *App) logBrowserClaimVerification(session *claimCaptchaSession, body sha
 	}
 	a.claimDiagnosticRoute(ctx, diagnostic)
 	detail := claimLogDetail(fault.FailureDetail(failure), diagnostic)
-	return a.exec("INSERT INTO claim_log(account_id,ts,plan_id,ok,code,message,trigger,error_detail) VALUES(?,?,?,?,?,?,?,?)", session.scope.accountID, shared.NowMS(), session.planID, 0, failure.Code, fault.FailureReason(failure), "manual", shared.JSON(detail))
+	return a.recordClaim(claimLogEntry{accountID: session.scope.accountID, planID: session.planID, trigger: "manual",
+		code: failure.Code, message: fault.FailureReason(failure), detail: detail}, false)
 }

@@ -9,8 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	childproc "zcode2api/internal/server/process"
-	"zcode2api/internal/server/shared"
+
+	"zcode2api/internal/platform"
+	"zcode2api/internal/shared"
 )
 
 func (a *App) captchaModulePath(configured string) string {
@@ -28,9 +29,9 @@ func (a *App) resolveCaptchaNode(configured string) (string, error) {
 		configured = "node"
 	}
 	if configured == "node" {
-		return childproc.ResolveExecutable(a.root, configured, filepath.Join(a.root, "node"))
+		return platform.ResolveExecutable(a.root, configured, filepath.Join(a.root, "node"))
 	}
-	return childproc.ResolveExecutable(a.root, configured)
+	return platform.ResolveExecutable(a.root, configured)
 }
 
 const captchaRuntimeProbe = `
@@ -82,7 +83,7 @@ func (a *App) captchaRuntimeStatus(parent context.Context, options shared.M) sha
 	}
 	parameters := a.browserParameters(options)
 	parameters["browser_helper"] = helper
-	command, output := childproc.NewJSONCommand(ctx, binary, parameters, "--input-type=commonjs", "-e", captchaRuntimeProbe)
+	command, output := platform.NewJSONCommand(ctx, binary, parameters, "--input-type=commonjs", "-e", captchaRuntimeProbe)
 	command.Dir = a.root
 	if err := command.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -90,7 +91,7 @@ func (a *App) captchaRuntimeStatus(parent context.Context, options shared.M) sha
 		}
 		return result
 	}
-	probe := shared.Obj(shared.Parse(string(output.Value), nil))
+	probe := shared.Obj(shared.ParseBytes(output.Value, nil))
 	version := shared.Str(probe["node_version"])
 	major, err := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
 	if err != nil {
@@ -166,9 +167,9 @@ func (a *App) installClaimBrowser(parent context.Context, options shared.M, down
 	parameters := a.browserParameters(options)
 	run := func(args ...string) error {
 		command := exec.CommandContext(ctx, node, args...)
-		childproc.PrepareBrowserProcess(command)
+		platform.PrepareBrowserProcess(command)
 		command.Env = append(os.Environ(), "PLAYWRIGHT_BROWSERS_PATH="+shared.Str(parameters["browser_cache"]), "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1")
-		command.Cancel = func() error { childproc.KillBrowserProcess(command); return nil }
+		command.Cancel = func() error { platform.KillBrowserProcess(command); return nil }
 		command.WaitDelay = 2 * time.Second
 		return command.Run()
 	}

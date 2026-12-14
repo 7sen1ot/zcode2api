@@ -3,28 +3,95 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"sort"
+	"strings"
 	"time"
-	accountdata "zcode2api/internal/server/account"
-	"zcode2api/internal/server/fault"
-	"zcode2api/internal/server/shared"
-	"zcode2api/internal/server/storage"
+
+	accountdata "zcode2api/internal/account"
+	settings "zcode2api/internal/config"
+	"zcode2api/internal/fault"
+	"zcode2api/internal/shared"
+	"zcode2api/internal/storage"
 )
 
 const claimDiscoveryAccountTimeout = 10 * time.Second
 
+const dailyClaimCandidateTTL = 10 * time.Minute
+
 const dailyClaimCandidateRecoveryVersion = 3
+
+func (a *App) discover(ctx context.Context, id string, dailyOnly, cachedOnly bool) (shared.M, error) {
+	ctx = context.WithValue(ctx, manualClaimContextKey{}, true)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	statement := "SELECT * FROM accounts"
+	args := []any{}
+	if id != "" {
+		statement += " WHERE id=?"
+		args = append(args, id)
+	}
+	rows, err := a.queryRows(ctx, statement+" ORDER BY created_at", args...)
+	if err != nil {
+		return nil, fmt.Errorf("账号清单查询失败: %w", err)
+	}
+	accounts := []shared.M{}
+	for _, v := range rows {
+		r := shared.Obj(v)
+		if a.accountTokens(r)["zcode_jwt"] != "" {
+			accounts = append(accounts, r)
+		}
+	}
+	previews := make([]any, len(accounts))
+	shared.ParallelFor(len(accounts), settings.AccountOperationConcurrency, func(index int) {
+		// Keep account order and explicit errors for canceled or timed-out rows.
+		if dailyOnly && cachedOnly {
+			previews[index] = a.cachedDailyClaimAccount(accounts[index])
+			return
+		}
+		previews[index] = a.discoverClaimAccount(ctx, accounts[index], dailyOnly)
+	})
+	failed := 0
+	checkedAt := int64(0)
+	for _, preview := range previews {
+		if shared.Truth(shared.Obj(preview)["error"]) {
+			failed++
+		}
+		checkedAt = max(checkedAt, shared.Integer(shared.Obj(preview)["checked_at"]))
+	}
+	if !dailyOnly {
+		checkedAt = shared.NowMS()
+	}
+	return shared.M{"previews": previews, "checked": len(accounts), "failed": failed, "complete": failed == 0, "checked_at": checkedAt, "cached": dailyOnly && cachedOnly}, nil
+}
+
+func dailyFreePlans(plans []any) []any {
+	daily := []any{}
+	seen := map[string]bool{}
+	for _, v := range plans {
+		plan := shared.Obj(v)
+		id := strings.TrimSpace(shared.Str(plan["plan_id"]))
+		// Global Build and Weekend Build use changing plan IDs. Accept only
+		// these free-card campaigns from actionable upstream deliveries.
+		name := strings.Join(strings.Fields(strings.ToUpper(shared.Str(plan["name"]))), " ")
+		if id == "" || seen[id] || (name != "ZCODE GLOBAL BUILD" && name != "ZCODE WEEKEND BUILD") {
+			continue
+		}
+		seen[id] = true
+		daily = append(daily, plan)
+	}
+	return daily
+}
 
 func (a *App) cachedDailyClaimAccount(account shared.M) shared.M {
 	result := shared.M{"account_id": account["id"], "label": account["label"], "plans": []any{}, "stale": true}
-	plans, err := a.pendingDailyClaimPlans(account, nil)
+	plans, checkedAt, err := a.pendingDailyClaimPlans(account, nil)
 	if err != nil {
 		result["error"] = "已保存卡片读取失败"
 		return result
 	}
-	result["plans"] = plans
-	saved := shared.Obj(a.setting("daily_claim_candidates:"+shared.Str(account["id"]), nil))
-	result["checked_at"] = shared.Integer(saved["checked_at"])
+	result["plans"], result["checked_at"] = plans, checkedAt
 	return result
 }
 
@@ -38,7 +105,8 @@ func (a *App) discoverClaimAccount(ctx context.Context, account shared.M, dailyO
 		preview, err = a.preview(ctx, account, dailyOnly)
 	}
 	if err == nil {
-		result["plans"], result["checked_at"] = shared.Arr(preview["plans"]), shared.NowMS()
+		result["plans"] = shared.Arr(preview["plans"])
+		result["checked_at"] = shared.First(preview["checked_at"], shared.NowMS())
 		if preview["warning"] != nil {
 			result["warning"] = preview["warning"]
 		}
@@ -57,8 +125,8 @@ func (a *App) discoverClaimAccount(ctx context.Context, account shared.M, dailyO
 			// An upstream failure does not erase an account's known deliveries.
 			// Keep the error: cached cards are not a successful fresh query and
 			// must not cause the scheduler to proceed after a failed preview.
-			if cached, cacheErr := a.pendingDailyClaimPlans(account, nil); cacheErr == nil {
-				result["plans"], result["stale"] = cached, len(cached) > 0
+			if cached, checkedAt, cacheErr := a.pendingDailyClaimPlans(account, nil); cacheErr == nil {
+				result["plans"], result["checked_at"], result["stale"] = cached, checkedAt, len(cached) > 0
 			} else {
 				result["error"] = shared.Str(result["error"]) + "；已保存卡片读取失败"
 			}
@@ -74,64 +142,81 @@ func (a *App) discoverClaimAccount(ctx context.Context, account shared.M, dailyO
 	return result
 }
 
-// Marketing touch returns deliveries for this visit, not an inventory of all
-// unclaimed cards. Keep an account's actionable deliveries until expiry or a
-// confirmed claim, so refreshing and scheduled recovery cannot lose them.
-func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, error) {
-	id := shared.Str(account["id"])
-	now := shared.NowMS()
-	cutoff := now - (24 * time.Hour).Milliseconds()
+func dailyClaimCandidatesKey(id string) string {
+	return "daily_claim_candidates:" + id
+}
+
+func (a *App) dailyClaimCandidateScope(account shared.M) string {
 	identity := accountdata.JwtPayload(a.accountTokens(account)["zcode_jwt"])
-	scope := shared.Hash(shared.JSON([]any{a.origin, id, account["customer_id"], account["device_mid"], identity["user_id"]}))
-	key := "daily_claim_candidates:" + id
+	return shared.JSONHash([]any{a.origin, shared.Str(account["id"]), account["customer_id"], account["device_mid"], identity["user_id"]})
+}
+
+// Each delivery has its own cache deadline. Reading the cache or receiving
+// other cards on a later visit must not extend an earlier delivery.
+func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, int64, error) {
+	id := shared.Str(account["id"])
+	scope := a.dailyClaimCandidateScope(account)
+	key := dailyClaimCandidatesKey(id)
 	// Serialize read/merge/write against simultaneous page refreshes and the
 	// scheduler. No network request is made while holding this lock.
 	a.claimCandidatesMu.Lock()
 	defer a.claimCandidatesMu.Unlock()
-	settings, err := storage.Query(a.db, "SELECT v FROM settings WHERE k=?", key)
+	tx, err := a.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	saved := shared.M{}
-	if len(settings) > 0 {
-		saved = shared.Obj(shared.Parse(shared.Obj(settings[0])["v"], nil))
+	defer tx.Rollback()
+	// Read ownership and candidates together. Discard a late response if the
+	// account was deleted or replaced while the upstream request was in flight.
+	rows, err := storage.Query(tx, `SELECT a.id,a.customer_id,a.device_mid,a.enc_tokens,a.last_balance,s.v AS candidate_cache
+		FROM accounts a LEFT JOIN settings s ON s.k=? WHERE a.id=?`, key, id)
+	if err != nil {
+		return nil, 0, err
 	}
+	current := firstRow(rows)
+	if current == nil || a.dailyClaimCandidateScope(current) != scope {
+		return []any{}, 0, nil
+	}
+	now := shared.NowMS()
+	cacheCutoff := now - dailyClaimCandidateTTL.Milliseconds()
+	claimCutoff := now - (24 * time.Hour).Milliseconds()
+	savedJSON := shared.Str(current["candidate_cache"])
+	saved := shared.Obj(shared.Parse(savedJSON, nil))
 	candidates := map[string]shared.M{}
-	if saved["scope"] == scope {
-		for _, value := range shared.Arr(saved["plans"]) {
-			entry := shared.Obj(value)
-			plan := shared.Obj(entry["plan"])
-			end := shared.Integer(accountdata.SecondsMS(plan["ends_at"]))
-			if end > now {
-				entry["expires_at"] = end
-				candidates[shared.Str(plan["plan_id"])] = entry
-			}
+	add := func(plan shared.M, cachedAt int64) {
+		if cachedAt <= cacheCutoff || cachedAt > now {
+			return
 		}
-	}
-	add := func(plan shared.M) {
 		end := shared.Integer(accountdata.SecondsMS(plan["ends_at"]))
 		if end <= now {
 			return // Never retain a delivery with unknown or expired validity.
 		}
-		// Keep the advertised candidate until its expiry; the claim endpoint
-		// still decides eligibility when the account submits a request.
-		candidates[shared.Str(plan["plan_id"])] = shared.M{"plan": plan, "expires_at": end}
+		expiresAt := min(end, cachedAt+dailyClaimCandidateTTL.Milliseconds())
+		candidates[shared.Str(plan["plan_id"])] = shared.M{"plan": plan, "cached_at": cachedAt, "expires_at": expiresAt}
+	}
+	if saved["scope"] == scope {
+		for _, value := range shared.Arr(saved["plans"]) {
+			entry := shared.Obj(value)
+			// Older entries have no per-card timestamp. The account's checked_at
+			// may belong to an empty refresh, so it cannot date those cards.
+			add(shared.Obj(entry["plan"]), shared.Integer(entry["cached_at"]))
+		}
 	}
 	for _, value := range fresh {
-		add(shared.Obj(value))
+		add(shared.Obj(value), now)
 	}
 	if (saved["scope"] == nil || saved["scope"] == scope) && shared.Integer(saved["recovery_version"]) < dailyClaimCandidateRecoveryVersion {
 		// Upgrade recovery: old versions discarded delivery metadata, but a
 		// manual or scheduled verification failure identifies a prior candidate.
 		// Recover only those IDs; another account's plan alone is insufficient.
-		attempts, err := storage.Query(a.db, "SELECT DISTINCT plan_id FROM claim_log WHERE account_id=? AND ok=0 AND ts>=? AND code IN ('3012','upstream_risk_blocked','F001','captcha_risk_blocked','captcha_interaction_required','captcha_verification_failed','captcha_runtime_error','captcha_timeout','captcha_expired','claim_request_failed')", id, cutoff)
+		attempts, err := storage.Query(tx, "SELECT plan_id,MAX(ts) AS attempted_at FROM claim_log WHERE account_id=? AND ok=0 AND ts>? AND code IN ('3012','upstream_risk_blocked','F001','captcha_risk_blocked','captcha_interaction_required','captcha_verification_failed','captcha_runtime_error','captcha_timeout','captcha_expired','claim_request_failed') GROUP BY plan_id", id, cacheCutoff)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if len(attempts) > 0 {
-			rows, err := storage.Query(a.db, "SELECT last_balance FROM accounts WHERE last_balance IS NOT NULL")
+			rows, err := storage.Query(tx, "SELECT last_balance FROM accounts WHERE last_balance IS NOT NULL")
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			catalog := map[string]shared.M{}
 			for _, row := range rows {
@@ -146,29 +231,19 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, erro
 				attempt := shared.Obj(value)
 				planID := shared.Str(attempt["plan_id"])
 				if candidates[planID] == nil && catalog[planID] != nil {
-					add(catalog[planID])
+					add(catalog[planID], shared.Integer(attempt["attempted_at"]))
 				}
 			}
 		}
 	}
 	claimed := map[string]bool{}
-	rows, err := storage.Query(a.db, "SELECT DISTINCT plan_id FROM claim_log WHERE account_id=? AND ok=1 AND (ts>=? OR ends_at>?)", id, cutoff, now)
+	rows, err = storage.Query(tx, "SELECT DISTINCT plan_id FROM claim_log WHERE account_id=? AND ok=1 AND (ts>=? OR ends_at>?)", id, claimCutoff, now)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, value := range rows {
 		claimed[shared.Str(shared.Obj(value)["plan_id"])] = true
 	}
-	// Re-read after discovery: a simultaneous manual claim or balance poll
-	// may already have confirmed ownership while the upstream query ran.
-	currentRows, err := storage.Query(a.db, "SELECT * FROM accounts WHERE id=?", id)
-	if err != nil {
-		return nil, err
-	}
-	if len(currentRows) == 0 {
-		return []any{}, nil
-	}
-	current := shared.Obj(currentRows[0])
 	for _, value := range shared.Arr(accountdata.BalanceData(current)["plans"]) {
 		plan := shared.Obj(value)
 		if shared.Integer(accountdata.SecondsMS(plan["ends_at"])) > now {
@@ -194,8 +269,14 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, erro
 	if fresh != nil {
 		checkedAt = now
 	}
-	if err := a.setSetting(key, shared.M{"scope": scope, "plans": retained, "recovery_version": dailyClaimCandidateRecoveryVersion, "checked_at": checkedAt}); err != nil {
-		return nil, err
+	nextJSON := shared.JSON(shared.M{"scope": scope, "plans": retained, "recovery_version": dailyClaimCandidateRecoveryVersion, "checked_at": checkedAt})
+	if nextJSON != savedJSON && (fresh != nil || savedJSON != "" || len(retained) > 0) {
+		if _, err := tx.Exec(upsertSettingSQL, key, nextJSON); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
 	}
 	// A fresh actionable entry can be shown even without an expiry, but it
 	// cannot be carried forward into later discovery responses.
@@ -206,5 +287,177 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, erro
 			result = append(result, plan)
 		}
 	}
-	return result, nil
+	return result, checkedAt, nil
+}
+
+func (a *App) preview(ctx context.Context, r shared.M, dailyOnly bool) (shared.M, error) {
+	select {
+	case a.claimPreviewSlots <- struct{}{}:
+		defer func() { <-a.claimPreviewSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if dailyOnly {
+		preview, err := a.marketingPreview(ctx, r)
+		if err == nil {
+			preview["plans"] = dailyFreePlans(shared.Arr(preview["plans"]))
+		}
+		return preview, err
+	}
+	plans, warnings := []any{}, []string{}
+	seen := map[string]bool{}
+	for _, source := range []struct {
+		name string
+		load func(context.Context, shared.M) (shared.M, error)
+	}{{"活动卡", a.marketingPreview}, {"额度卡", a.billingPreview}} {
+		p, e := source.load(ctx, r)
+		if e != nil {
+			warnings = append(warnings, source.name+": "+e.Error())
+			continue
+		}
+		for _, v := range shared.Arr(p["plans"]) {
+			plan := shared.Obj(v)
+			id := strings.TrimSpace(shared.Str(plan["plan_id"]))
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			plan["plan_id"] = id
+			plans = append(plans, plan)
+		}
+	}
+	out := shared.M{"plans": plans}
+	if len(warnings) == 2 {
+		return out, fmt.Errorf("%s", strings.Join(warnings, "；"))
+	}
+	if len(warnings) > 0 {
+		out["warning"] = strings.Join(warnings, "；")
+	}
+	return out, nil
+}
+
+func (a *App) billingPreview(ctx context.Context, r shared.M) (shared.M, error) {
+	id := shared.Str(r["id"])
+	token, e := a.currentLoginJWT(ctx, id)
+	if e != nil {
+		return nil, e
+	}
+	res, e := a.api(ctx, r, "GET", "/api/v1/zcode-plan/billing/preview?app_version="+a.zcodeVersion()+"&platform="+url.QueryEscape(clientPlatformID()), token, nil, shared.M{"X-Device-Mid": r["device_mid"]}, a.jar(id))
+	if e != nil {
+		return nil, e
+	}
+	if !res.OK || !shared.CodeIs(res.JSON["code"], 0) {
+		return nil, fault.ApiFailure(res, "preview 失败")
+	}
+	d, ok := res.JSON["data"].(map[string]any)
+	if !ok || d == nil {
+		return nil, fmt.Errorf("preview 响应缺少 data，无法确认可领取清单")
+	}
+	if d["plans"] != nil {
+		if _, ok := d["plans"].([]any); !ok {
+			return nil, fmt.Errorf("preview 响应的 plans 格式无效")
+		}
+	}
+	return d, nil
+}
+
+func (a *App) marketingPreview(ctx context.Context, r shared.M) (shared.M, error) {
+	id := shared.Str(r["id"])
+	token, e := a.currentLoginJWT(ctx, id)
+	if e != nil {
+		return nil, e
+	}
+	res, e := a.api(ctx, r, "GET", "/api/v1/marketing/touch", token, nil, shared.M{"X-Device-Mid": r["device_mid"]}, a.jar(id))
+	if e != nil {
+		return nil, e
+	}
+	if !res.OK || !shared.CodeIs(res.JSON["code"], 0) {
+		return nil, fault.ApiFailure(res, "活动卡查询失败")
+	}
+	deliveries, ok := shared.Obj(res.JSON["data"])["deliveries"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("活动卡响应缺少 deliveries 清单或格式无效")
+	}
+	plans := []any{}
+	for _, v := range deliveries {
+		delivery := shared.Obj(v)
+		position := shared.Str(delivery["resource_position"])
+		if position != "banner" && position != "popup" {
+			continue
+		}
+		content := shared.Obj(delivery[position])
+		for _, v := range shared.Arr(content["buttons"]) {
+			action := shared.Obj(shared.Obj(v)["action"])
+			id := strings.TrimSpace(shared.Str(shared.Obj(action["args"])["plan_id"]))
+			if shared.Str(action["type"]) != "claim_zcode_plan" || id == "" {
+				continue
+			}
+			// Reward metadata alone does not establish claimability.
+			plan := shared.M{"plan_id": id, "name": id, "entitlements": []any{}}
+			for _, key := range []string{"background", "hero"} {
+				details := shared.Obj(shared.Obj(shared.Obj(content[key])["args"])["zcode_plan"])
+				if strings.TrimSpace(shared.Str(details["plan_id"])) == id {
+					plan = shared.Merge(details, shared.M{"plan_id": id, "name": shared.Fallback(details["name"], id), "entitlements": shared.Arr(details["entitlements"])})
+					break
+				}
+			}
+			plans = append(plans, plan)
+		}
+	}
+	// Every marketing query can consume an impression, including a full
+	// preview. Persist daily deliveries here so no discovery path loses them.
+	daily := dailyFreePlans(plans)
+	pending, checkedAt, err := a.pendingDailyClaimPlans(r, daily)
+	if err != nil {
+		return nil, err
+	}
+	dailyIDs := map[string]bool{}
+	for _, value := range daily {
+		dailyIDs[shared.Str(shared.Obj(value)["plan_id"])] = true
+	}
+	other := []any{}
+	for _, value := range plans {
+		if !dailyIDs[shared.Str(shared.Obj(value)["plan_id"])] {
+			other = append(other, value)
+		}
+	}
+	plans = append(other, pending...)
+	return shared.M{"plans": plans, "checked_at": checkedAt}, nil
+}
+
+func (a *App) incentives(ctx context.Context, r shared.M) (shared.M, error) {
+	token, e := a.currentLoginJWT(ctx, shared.Str(r["id"]))
+	if e != nil {
+		return nil, e
+	}
+	res, e := a.api(ctx, r, "GET", "/api/v1/incentive/referral/summary", token, nil, nil, nil)
+	if e != nil {
+		return nil, e
+	}
+	if !res.OK {
+		return nil, fault.ApiFailure(res, "奖励任务查询失败")
+	}
+	d := shared.Obj(res.JSON["data"])
+	rewards, tasks := []any{}, []any{}
+	for _, role := range []string{"invitee", "inviter"} {
+		section := shared.Obj(d[role])
+		if section["visible"] == false {
+			continue
+		}
+		for _, v := range shared.Arr(section["rewards"]) {
+			r := shared.Obj(v)
+			p := shared.Obj(r["progress"])
+			var plan any
+			if r["plan"] != nil {
+				x := shared.Obj(r["plan"])
+				plan = shared.M{"name": x["name"], "plan_id": x["plan_id"], "entitlements": shared.Arr(x["entitlements"])}
+			}
+			rewards = append(rewards, shared.M{"role": role, "title": shared.First(r["title"], r["reward_type"], "活动奖励"), "description": shared.Fallback(r["description"], ""), "rule": shared.Fallback(r["rule"], ""), "state": shared.Fallback(r["state"], ""), "current": shared.First(p["current"], r["current"], 0), "target": shared.First(p["target"], r["target"], 0), "issued": shared.First(r["issued"], 0), "plan": plan})
+		}
+	}
+	for _, v := range shared.Arr(shared.Obj(d["invitee"])["tasks"]) {
+		t := shared.Obj(v)
+		tasks = append(tasks, shared.M{"key": t["key"], "completed": shared.Truth(t["completed"])})
+	}
+	return shared.M{"active": shared.Str(shared.Obj(d["gameplay"])["status"]) == "online", "ends_at": shared.Obj(d["gameplay"])["ends_at"], "tasks": tasks, "rewards": rewards}, nil
 }

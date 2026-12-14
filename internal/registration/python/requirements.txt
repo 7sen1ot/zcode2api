@@ -1,0 +1,7 @@
+# 运行时依赖（未列出的都是标准库）
+# Playwright 仅提供 Python 客户端，运行时会匹配设置页的版本并复用其浏览器。
+playwright>=1.40.0
+requests>=2.31.0
+numpy>=1.26.0
+Pillow>=10.0.0
+ddddocr>=1.4.11

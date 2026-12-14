@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"zcode2api/internal/server/update"
+	"zcode2api/internal/update"
 )
 
 type updateTransport func(*http.Request) (*http.Response, error)

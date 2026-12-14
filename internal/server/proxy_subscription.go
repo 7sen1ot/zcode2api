@@ -15,10 +15,11 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"zcode2api/internal/server/fault"
-	childproc "zcode2api/internal/server/process"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
+
+	"zcode2api/internal/fault"
+	"zcode2api/internal/platform"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
 )
 
 type managedProxyRuntime struct {
@@ -50,7 +51,7 @@ func (a *App) acquireManagedProxy(ctx context.Context, options shared.M) (*manag
 		manager.mu.Unlock()
 		return nil, routing.ProxyFailure("proxy_canceled", "代理准备已取消")
 	}
-	key := shared.Hash(shared.JSON(options))
+	key := shared.JSONHash(options)
 	current := manager.current
 	if current != nil && current.key == key && current.alive() && time.Now().Before(current.expires) {
 		current.references++
@@ -203,7 +204,7 @@ func (a *App) startManagedProxy(ctx context.Context, options shared.M) (*managed
 	}
 	processCtx, cancel := context.WithCancel(a.ctx)
 	command := exec.CommandContext(processCtx, binary, "-d", directory, "-f", filename)
-	childproc.HideChildWindow(command)
+	platform.HideChildWindow(command)
 	command.Stdout, command.Stderr = io.Discard, io.Discard
 	command.WaitDelay = 2 * time.Second
 	if err = command.Start(); err != nil {
@@ -268,9 +269,9 @@ func (a *App) managedMihomoPath() string {
 func (a *App) resolveMihomo(configured string) (string, error) {
 	if configured == "" || configured == "mihomo" {
 		// Portable deployments may place Mihomo beside config.json.
-		return childproc.ResolveExecutable(a.root, "mihomo", a.managedMihomoPath(), filepath.Join(a.root, "mihomo"))
+		return platform.ResolveExecutable(a.root, "mihomo", a.managedMihomoPath(), filepath.Join(a.root, "mihomo"))
 	}
-	return childproc.ResolveExecutable(a.root, configured)
+	return platform.ResolveExecutable(a.root, configured)
 }
 
 func (a *App) mihomoStatus() shared.M {

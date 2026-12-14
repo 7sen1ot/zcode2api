@@ -6,9 +6,10 @@ import (
 	"net/url"
 	"strings"
 	"time"
-	"zcode2api/internal/server/fault"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
+
+	"zcode2api/internal/fault"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
 )
 
 // Guard state is shared by inference, management requests and SDK executions.
@@ -28,10 +29,15 @@ type upstreamRequestScope struct {
 	inference                                  bool
 }
 
-const riskCooldownLimit = 64 * time.Minute
+// Cap locally computed delays while honoring longer upstream Retry-After values.
+const localCooldownLimit = time.Minute
+
+func localRateLimitInterval(ms any) time.Duration {
+	return min(localCooldownLimit, shared.Ms(shared.Fallback(ms, 1000)))
+}
 
 func cooldownDelay(base time.Duration, failures int) time.Duration {
-	return min(riskCooldownLimit, base*time.Duration(1<<uint(max(0, min(7, failures)-1))))
+	return min(localCooldownLimit, base*time.Duration(1<<uint(max(0, min(7, failures)-1))))
 }
 
 func (entry *upstreamCooldown) retryAfter() time.Duration {
@@ -53,8 +59,7 @@ func (entry *upstreamCooldown) refusal() *fault.Failure {
 	return &failure
 }
 
-// Call with a.mu held. Only the admitted generation can advance the backoff;
-// concurrent replies from an older batch cannot turn one refusal into 64 minutes.
+// Call with a.mu held. Only the admitted generation can advance the backoff.
 func (a *App) recordUpstreamCooldownLocked(key string, generation uint64, failure *fault.Failure, base time.Duration, inference bool) {
 	if a.cooldownEpochs[key] != generation {
 		if entry := a.upstreamCooldowns[key]; entry != nil {
@@ -117,15 +122,20 @@ func (a *App) persistUpstreamCooldownLocked(key string) {
 	}
 }
 
-func (a *App) restoreUpstreamCooldowns() {
+func (a *App) restoreUpstreamCooldowns() error {
+	rows, err := a.queryRows(a.ctx, "SELECT * FROM upstream_cooldowns")
+	if err != nil {
+		return err
+	}
 	a.upstreamCooldowns = map[string]*upstreamCooldown{}
-	for _, value := range a.rows("SELECT * FROM upstream_cooldowns") {
+	for _, value := range rows {
 		row := shared.Obj(value)
 		key := shared.Str(row["scope"])
 		failure := fault.Failure{Kind: shared.Str(row["kind"]), Code: shared.Str(row["code"]), VerifyCode: shared.Str(row["verify_code"])}
 		failure.Message = fault.ConciseFailureMessage(&failure)
 		a.upstreamCooldowns[key] = &upstreamCooldown{until: time.UnixMilli(shared.Integer(row["until_ms"])), failures: max(1, min(7, int(shared.Integer(row["failures"])))), failure: failure, inference: shared.Truth(row["inference"]), generation: a.advanceCooldownEpochLocked(key)}
 	}
+	return nil
 }
 
 func (s upstreamRequestScope) keys() []string {
@@ -186,7 +196,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 	if ctx.Value(manualClaimContextKey{}) == true {
 		return ctx, func(*fault.Failure) {}, nil
 	}
-	baseDelay := min(15*time.Minute, max(time.Second, shared.Ms(shared.Fallback(a.configValue("retry", "rate_limit_retry_interval_ms"), 1000))))
+	baseDelay := max(time.Second, localRateLimitInterval(a.configValue("retry", "rate_limit_retry_interval_ms")))
 	parent, _ := ctx.Value(upstreamAdmissionKey{}).(upstreamAdmission)
 	admitted := upstreamAdmission{app: a, generations: map[string]uint64{}, inference: scope.inference}
 	if parent.app == a {
@@ -258,9 +268,9 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 			switch {
 			case failure.Code == "upstream_waf_blocked":
 				key, delay = scope.exit, time.Minute
-			case failure.VerifyCode == "F010" || failure.Code == "F010":
+			case failure.VerifyCode == "F010" || failure.Code == "F010" || failure.Code == "captcha_ip_rate_limited":
 				key, delay = scope.exit, time.Minute
-			case failure.VerifyCode == "F011" || failure.Code == "F011":
+			case failure.VerifyCode == "F011" || failure.Code == "F011" || failure.Code == "captcha_device_rate_limited":
 				key, delay = scope.device, time.Minute
 			case failure.Kind == "risk" && (failure.Code == "captcha_risk_blocked" || failure.Code == "F001"):
 				key, delay = scope.verification, time.Minute

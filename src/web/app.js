@@ -94,6 +94,7 @@ window.addEventListener('storage', event => {
   if (token === TOKEN) return;
   keySecretDialog?.close();
   TOKEN = token;
+  Z2ARegistration.close();
   if (TOKEN) void boot();
   else showLogin();
 });
@@ -182,11 +183,12 @@ function showLogin() {
   pendingRender = null;
   renderTask?.controller.abort();
   keySecretDialog?.close();
+  Z2ARegistration.close();
   $('#startup-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
   $('#app-view').classList.add('hidden');
 }
-window.addEventListener('pagehide', () => keySecretDialog?.close());
+window.addEventListener('pagehide', () => { keySecretDialog?.close(); Z2ARegistration.close(); });
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const card = $('.login-card');
@@ -659,6 +661,19 @@ function accountNameMarkup(a, action = 'detail') {
   return `<button type="button" class="account-name-button" data-act="${action}" data-id="${esc(a.id)}" data-tooltip="${esc(name)} · ${esc(officialID)}">${avatarMarkup(a.platform_name, a.id)}<span class="account-identity"><span class="account-row-name">${esc(name)}</span><span class="account-row-id">${esc(officialID)}</span></span><span class="account-row-family">${family}</span></button>`;
 }
 
+function dashboardBalance({ totalRemaining, remainingByModel = {} }) {
+  const models = Object.entries(remainingByModel).filter(([, amount]) => amount > 0);
+  return `<div class="statcard dashboard-balance">
+    <div class="balance-total">
+      <span class="t">剩余额度合计${models.length ? infoTip('共享额度会显示在各适用模型下，合计只计算一次。', '剩余额度') : ''}</span>
+      <div class="stat" title="${esc(fmtInt(totalRemaining))} Token">${fmtQuota(totalRemaining)}<small> Token</small></div>
+    </div>
+    ${models.length ? `<dl class="model-balances" aria-label="各模型剩余额度（Token）">
+      ${models.map(([model, amount]) => `<div><dt>${esc(model)}</dt><dd title="${esc(fmtInt(amount))} Token">${fmtQuota(amount)}</dd></div>`).join('')}
+    </dl>` : ''}
+  </div>`;
+}
+
 async function pageDashboard(main, read) {
   const hours = window._dashboardHours || 'all';
   const d = await read('/api/dashboard?' + new URLSearchParams({ hours, view: 'overview' }));
@@ -689,7 +704,7 @@ async function pageDashboard(main, read) {
       </div>
     </section>
     <section class="dashboard-secondary" aria-label="额度与账号指标">
-      ${statcard('剩余额度', `<span title="${esc(fmtInt(d.summary.totalRemaining))} Token">${fmtQuota(d.summary.totalRemaining)}<small> Token</small></span>`, { icon: 'layers' })}
+      ${dashboardBalance(d.summary)}
       ${statcard('24 小时缓存命中率', cacheRate, { ratio: cacheInput > 0 ? cached / cacheInput * 100 : 0, hint: `${fmtQuota(cached)} / ${fmtQuota(cacheInput)} 输入 Token` })}
       ${statcard('24 小时忙碌率', busyPct, { ratio: d.busy_24h.total ? d.busy_24h.busy / d.busy_24h.total * 100 : 0, tone: Number.parseFloat(busyPct) >= 30 ? 'warning' : 'neutral', hint: `${fmtInt(d.busy_24h.busy)} / ${fmtInt(d.busy_24h.total)} 次网关请求` })}
     </section>
@@ -752,7 +767,7 @@ async function pageAccounts(main, read) {
   const pending = accounts.reduce((sum, a) => sum + (Number(a.pending_total) || 0), 0);
   const pill = (v, label) => `<button type="button" data-st="${v}" aria-pressed="${f.status === v}" class="${f.status === v ? 'is-selected' : ''}">${label}<span class="cnt">${v === 'all' ? accounts.length : v === 'needs_relogin' ? attention : statusCounts[v] || 0}</span></button>`;
   main.innerHTML = `
-  ${pagehead('账号管理', `<button class="btn" id="accounts-refresh">${icon('refresh', 14)}刷新</button><button class="btn" id="accounts-import">${icon('import', 14)}导入</button><button class="btn" id="accounts-export" ${accounts.length ? '' : 'disabled'}>${icon('export', 14)}导出</button><button class="btn primary" id="add-btn">${icon('plus', 14)}添加账号</button>`)}
+  ${pagehead('账号管理', `<button class="btn" id="accounts-refresh">${icon('refresh', 14)}刷新</button><button class="btn" id="accounts-import">${icon('import', 14)}导入</button><button class="btn" id="accounts-export" ${accounts.length ? '' : 'disabled'}>${icon('export', 14)}导出</button><button class="btn" id="accounts-register">${icon('users', 14)}注册账号</button><button class="btn primary" id="add-btn">${icon('plus', 14)}添加账号</button>`)}
   <section class="overview-strip account-overview" aria-label="账号概览">
     <div><span>当前可用额度</span><strong title="${esc(fmtInt(remaining))} token">${fmtQuota(remaining)}<small> token</small></strong></div>
     <div><span>已领取 · 待生效</span><strong title="${esc(fmtInt(pending))} token">${fmtQuota(pending)}<small> token</small></strong></div>
@@ -766,6 +781,7 @@ async function pageAccounts(main, read) {
   <nav class="status-pills account-filters" id="acc-status" aria-label="按账号状态筛选">${pill('all', '全部')}${pill('active', '可用')}${pill('needs_relogin', '需处理')}${pill('cooldown', '冷却中')}${pill('expired', '已过期')}</nav>
   <section><div id="acc-table"></div></section>`;
   $('#add-btn').addEventListener('click', () => addAccountModal());
+  $('#accounts-register').addEventListener('click', () => Z2ARegistration.open(groups));
   $('#accounts-import').addEventListener('click', () => importAccountsModal(groups));
   $('#accounts-export').addEventListener('click', () => exportAccountsModal(accounts, filterAccounts(accounts, gmap, f)));
   $('#accounts-refresh').addEventListener('click', () => render({ swap: true }));

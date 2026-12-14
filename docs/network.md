@@ -7,7 +7,7 @@
 在「设置 → 出站代理」选择来源、加载节点并保存：
 
 - 手填模式支持 HTTP/HTTPS 地址，每行一个，可带用户名和密码，最多填写 64 个地址。
-- 订阅由服务端直接通过 HTTPS 获取，响应体上限为 2 MiB。支持 URI 或 Base64 URI 列表中的 VLESS TCP/WS（含 Reality）、Hysteria2 和 HTTP/HTTPS。筛选并去重后超过 64 个节点会报错。[订阅读取](../internal/server/proxy_subscription.go) · [节点解析](../internal/server/proxy/subscription.go)
+- 订阅由服务端直接通过 HTTPS 获取，响应体上限为 2 MiB。支持 URI 或 Base64 URI 列表中的 VLESS TCP/WS（含 Reality）、Hysteria2 和 HTTP/HTTPS。筛选并去重后超过 64 个节点会报错。[订阅读取](../internal/server/proxy_subscription.go) · [节点解析](../internal/proxy/subscription.go)
 
 账号固定代理优先于全局代理池；账号未设代理且全局代理关闭时直连。程序不读取 Windows 系统代理。推理优先使用指定节点，否则选第一个可用节点，正常请求保持当前节点；手填池中的领卡使用独立游标逐次选择可用出口，不改变推理的粘性出口。
 

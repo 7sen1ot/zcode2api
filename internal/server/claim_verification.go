@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	captchasdk "zcode2api/internal/server/captcha"
-	"zcode2api/internal/server/fault"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
+
+	captchasdk "zcode2api/internal/captcha"
+	"zcode2api/internal/fault"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
 )
 
 type claimCaptchaDiagnosticKey struct{}
@@ -18,11 +19,14 @@ func (a *App) claimVerification(ctx context.Context, id, plan string, configOnly
 	if strings.TrimSpace(plan) == "" {
 		return nil, fault.Invalid("缺少 plan_id")
 	}
-	account := a.account(id)
+	account, err := a.readAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	if account == nil {
 		return nil, fmt.Errorf("账号不存在")
 	}
-	if shared.Str(a.tokens(id)["zcode_jwt"]) == "" {
+	if a.accountTokens(account)["zcode_jwt"] == "" {
 		return nil, fault.Invalid("该账号无 zcode_jwt，无法领取")
 	}
 	ctx = context.WithValue(ctx, manualClaimContextKey{}, true)
@@ -124,7 +128,7 @@ func (a *App) newClaimCaptchaSession(ctx context.Context, scope captchaTicketSco
 }
 
 func (a *App) cancelClaimVerification(token string) *claimCaptchaSession {
-	if !routing.HexIDPattern.MatchString(token) {
+	if !shared.HexIDPattern.MatchString(token) {
 		return nil
 	}
 	key := shared.Hash(token)

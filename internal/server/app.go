@@ -1,10 +1,10 @@
+// Package server runs the admin console and inference gateway. Both listeners
+// share one App so account scheduling, settings and background jobs stay in sync.
 package server
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"errors"
 	"io"
 	"io/fs"
 	"log"
@@ -12,37 +12,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
-	accountdata "zcode2api/internal/server/account"
-	settings "zcode2api/internal/server/config"
-	"zcode2api/internal/server/fault"
-	"zcode2api/internal/server/shared"
-	"zcode2api/internal/server/storage"
+
+	accountdata "zcode2api/internal/account"
+	settings "zcode2api/internal/config"
+	"zcode2api/internal/shared"
+	"zcode2api/internal/storage"
 )
-
-type accountState struct {
-	Inflight        int
-	LastUsed        int64
-	BusyUntil       int64
-	BusyGeneration  int64
-	BusyProbe       bool
-	BusyBackoffStep int
-	QuotaExhausted  bool
-	exhaustedModels map[string]bool
-}
-
-func (s *accountState) quotaBlocked(model string) bool {
-	return s.QuotaExhausted || s.exhaustedModels[strings.ToLower(model)]
-}
-
-type profileEntry struct {
-	Key   string
-	Name  any
-	Until int64
-	Done  chan struct{}
-}
 
 type App struct {
 	db                    *sql.DB
@@ -102,6 +79,7 @@ type App struct {
 	captchaRuntimeCache   dependencyStatusCache
 	mihomoStatusCache     dependencyStatusCache
 	updates               updateManager
+	registration          registrationManager
 }
 
 func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
@@ -141,7 +119,7 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 		clients:               make(map[string]*http.Client),
 		jars:                  make(map[string]*diskJar),
 		claimLocks:            make(map[string]bool),
-		claimPreviewSlots:     make(chan struct{}, shared.AccountOperationConcurrency),
+		claimPreviewSlots:     make(chan struct{}, settings.AccountOperationConcurrency),
 		claimReschedule:       make(chan struct{}, 1),
 		flowLocks:             make(map[string]bool),
 		reauth:                make(map[string]int64),
@@ -151,111 +129,15 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 		usageLogCleanupWake:   make(chan struct{}, 1),
 		proxyHealthReschedule: make(chan struct{}, 1),
 	}
-	a.balances.slots = make(chan struct{}, shared.AccountOperationConcurrency)
-	if e = a.loadConfigOverrides(); e != nil {
-		a.Close()
-		return nil, e
+	a.balances.slots = make(chan struct{}, settings.AccountOperationConcurrency)
+	for _, initialize := range []func() error{a.loadConfigOverrides, a.ensureGroups, a.restoreProxyState, a.restoreUpstreamCooldowns} {
+		if e = initialize(); e != nil {
+			a.Close()
+			return nil, e
+		}
 	}
-	if e = a.ensureGroups(); e != nil {
-		a.Close()
-		return nil, e
-	}
-	a.restoreProxyState()
-	a.restoreUpstreamCooldowns()
 	a.background(a.runAccountQueue)
 	return a, nil
-}
-
-func (a *App) loadConfigOverrides() error {
-	tx, err := a.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	rows, err := storage.Query(tx, "SELECT k,v FROM settings WHERE k IN ('config_overrides','retry','balance_poll_30s_migrated')")
-	if err != nil {
-		return err
-	}
-	values := shared.M{}
-	for _, value := range rows {
-		row := shared.Obj(value)
-		values[shared.Str(row["k"])] = shared.Parse(row["v"], nil)
-	}
-	cfg := shared.Clone(a.cfg)
-	saved := shared.Obj(values["config_overrides"])
-	migrateBalancePoll := !shared.Truth(values["balance_poll_30s_migrated"])
-	clean := settings.KnownConfig(cfg, saved)
-	// The old retry row overrode individual fields even when the console had
-	// saved a different value. Persist only those fields so file defaults stay live.
-	legacy, hasLegacy := values["retry"]
-	if retry := settings.KnownConfig(shared.Obj(cfg["retry"]), shared.Obj(legacy)); len(retry) > 0 {
-		clean["retry"] = shared.Merge(shared.Obj(clean["retry"]), retry)
-	}
-	if !settings.ValidUsageLogRetentionDays(cfg["usage_log_retention_days"]) {
-		cfg["usage_log_retention_days"] = settings.DefaultUsageLogRetentionDays
-	}
-	if v, present := clean["usage_log_retention_days"]; present && !settings.ValidUsageLogRetentionDays(v) {
-		delete(clean, "usage_log_retention_days")
-	}
-	settings.MigrateTemplateSettings(clean)
-	for k, v := range clean {
-		cfg[k] = settings.MergeOverride(k, cfg[k], v)
-	}
-	// Migrate the previous five-second default once. Preserve custom intervals
-	// and allow later explicit edits, including opting back into five seconds.
-	if migrateBalancePoll && shared.Num(cfg["poll_interval_sec"]) == 5 {
-		cfg["poll_interval_sec"] = settings.DefaultBalancePollInterval
-		clean["poll_interval_sec"] = settings.DefaultBalancePollInterval
-	}
-	if shared.Num(cfg["poll_concurrency"]) > shared.AccountOperationConcurrency {
-		cfg["poll_concurrency"] = shared.AccountOperationConcurrency
-		if _, present := clean["poll_concurrency"]; present {
-			clean["poll_concurrency"] = shared.AccountOperationConcurrency
-		}
-	}
-	if shared.JSON(clean) != shared.JSON(saved) {
-		if _, err := tx.Exec(upsertSettingSQL, "config_overrides", shared.JSON(clean)); err != nil {
-			return err
-		}
-	}
-	if hasLegacy {
-		if _, err := tx.Exec("DELETE FROM settings WHERE k='retry'"); err != nil {
-			return err
-		}
-	}
-	if migrateBalancePoll {
-		if _, err := tx.Exec(upsertSettingSQL, "balance_poll_30s_migrated", "true"); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	a.cfg, a.overrides = cfg, clean
-	return nil
-}
-
-func (a *App) config(keys ...string) shared.M {
-	a.configMu.RLock()
-	defer a.configMu.RUnlock()
-	if len(keys) == 0 {
-		return shared.Clone(a.cfg)
-	}
-	out := make(shared.M, len(keys))
-	for _, key := range keys {
-		out[key] = shared.CloneValue(a.cfg[key])
-	}
-	return out
-}
-
-func (a *App) configValue(path ...string) any {
-	a.configMu.RLock()
-	defer a.configMu.RUnlock()
-	var value any = a.cfg
-	for _, key := range path {
-		value = shared.Obj(value)[key]
-	}
-	return shared.CloneValue(value)
 }
 
 func (a *App) Close() {
@@ -277,6 +159,15 @@ func (a *App) Close() {
 func (a *App) background(f func()) { a.wg.Go(f) }
 
 func (a *App) Run(ctx context.Context) error {
+	// Read recovery state before publishing the listening ports.
+	accounts, err := a.queryRows(ctx, "SELECT id FROM accounts ORDER BY created_at")
+	if err != nil {
+		return err
+	}
+	flows, err := a.queryRows(ctx, "SELECT flow_id,status FROM oauth_flows WHERE status IN ('pending','exchanging')")
+	if err != nil {
+		return err
+	}
 	cfg := a.config()
 	host := shared.Str(cfg["host"])
 	gwHost, webHost := host, host
@@ -301,13 +192,13 @@ func (a *App) Run(ctx context.Context) error {
 	w := &http.Server{Handler: a.AdminHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	g := &http.Server{Handler: a.GatewayHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	info := shared.M{"web_port": a.webPort, "gateway_port": a.gatewayPort, "pid": os.Getpid(), "backend": "go", "updated_at": time.Now().UTC().Format(time.RFC3339)}
-	if e = os.WriteFile(filepath.Join(a.data, "ports.json"), []byte(shared.JSON(info)), 0600); e != nil {
+	if e = os.WriteFile(filepath.Join(a.data, "ports.json"), shared.JSONBytes(info), 0600); e != nil {
 		wl.Close()
 		gl.Close()
 		return e
 	}
 	a.log.Printf("Go HTTP 服务已启动 Web: http://%s:%d 网关: http://%s:%d/v1 管理密码文件: %s", host, a.webPort, host, a.gatewayPort, filepath.Join(a.data, "admin-password.txt"))
-	a.startWorkers()
+	a.startWorkers(accounts, flows)
 	errs := make(chan error, 2)
 	go func() { errs <- w.Serve(wl) }()
 	go func() { errs <- g.Serve(gl) }()
@@ -342,95 +233,17 @@ func updateHealthHost(address *net.TCPAddr) string {
 	return address.IP.String()
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(shared.JSONBytes(v))
-}
-
-func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
-	defer r.Body.Close()
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		var networkError net.Error
-		transportError := errors.As(err, &networkError) || errors.Is(err, io.ErrUnexpectedEOF)
-		switch {
-		case errors.As(err, &tooLarge):
-			return nil, &fault.Failure{Status: http.StatusRequestEntityTooLarge, Kind: "invalid", Code: "body_too_large", Message: "请求体超过限制", LocalOnly: true}
-		case networkError != nil && networkError.Timeout() || r.Context().Err() == context.DeadlineExceeded:
-			return nil, &fault.Failure{Status: http.StatusRequestTimeout, Kind: "invalid", Code: "request_body_timeout", Message: "读取请求体超时", LocalOnly: true}
-		// net/http also cancels the context on a connection read error.
-		case errors.Is(err, context.Canceled) || r.Context().Err() == context.Canceled && !transportError:
-			return nil, &fault.Failure{Status: 499, Kind: "canceled", Code: "canceled", Message: "请求已取消", LocalOnly: true}
-		default:
-			return nil, &fault.Failure{Status: http.StatusBadRequest, Kind: "invalid", Code: "request_body_read_error", Message: "未能完整读取请求体", LocalOnly: true}
-		}
+func (a *App) startWorkers(accounts, flows []any) {
+	for i, v := range accounts {
+		a.scheduleNext(shared.Str(shared.Obj(v)["id"]), time.Duration(i)*300*time.Millisecond)
 	}
-	if len(bytes.TrimSpace(b)) == 0 {
-		return shared.M{}, nil
-	}
-	v := shared.ParseBytes(b, nil)
-	m, ok := v.(map[string]any)
-	if !ok {
-		return nil, fault.Invalid("请求体必须为 JSON 对象")
-	}
-	return m, nil
-}
-
-func (a *App) ip(r *http.Request) string {
-	ip, _, e := net.SplitHostPort(r.RemoteAddr)
-	if e != nil {
-		ip = r.RemoteAddr
-	}
-	if shared.Truth(a.configValue("trust_proxy")) {
-		if f := r.Header.Get("X-Forwarded-For"); f != "" {
-			return strings.TrimSpace(strings.Split(f, ",")[0])
-		}
-	}
-	return ip
-}
-
-func (a *App) health(w http.ResponseWriter, r *http.Request, scope string) bool {
-	if r.Method != "GET" {
-		return false
-	}
-	switch r.URL.Path {
-	case "/healthz":
-		writeJSON(w, 200, shared.M{"ok": true, "scope": scope, "version": a.version, "inference_driver": settings.InferenceDriver, "backend": "go", "ts": shared.NowMS()})
-		return true
-	case "/readyz":
-		n := shared.Integer(a.row("SELECT COUNT(*) n FROM accounts WHERE status='active'")["n"])
-		status := 200
-		if n == 0 {
-			status = 503
-		}
-		writeJSON(w, status, shared.M{"ok": n > 0, "scope": scope, "active_accounts": n, "inference_driver": settings.InferenceDriver})
-		return true
-	}
-	return false
-}
-
-func (a *App) guard(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if v := recover(); v != nil {
-				a.log.Printf("request panic: %v", v)
-				writeJSON(w, 500, shared.M{"ok": false, "error": "内部服务错误"})
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (a *App) scheduleNext(id string, delay time.Duration) {
-	a.mu.Lock()
-	due := shared.NowMS() + delay.Milliseconds()
-	if pending, exists := a.pollDue[id]; !exists || due < pending {
-		a.pollDue[id] = due
-		shared.Wake(a.pollWake)
-	}
-	a.mu.Unlock()
+	a.restoreOAuth(flows)
+	a.startDailyClaims()
+	a.startProxyHealthProbes()
+	a.startBalanceSnapshotCleanup()
+	a.startUsageLogCleanup()
+	a.startUpdateBackupCleanup()
+	a.background(a.runAccountPolling)
 }
 
 // Operations stop when either their caller or the service is canceled; zero disables the timeout.
@@ -445,5 +258,3 @@ func (a *App) operationContext(parent context.Context, timeout time.Duration) (c
 	stop := context.AfterFunc(a.ctx, cancel)
 	return ctx, func() { stop(); cancel() }
 }
-
-func (a *App) account(id string) shared.M { return a.row("SELECT * FROM accounts WHERE id=?", id) }

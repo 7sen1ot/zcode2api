@@ -2,14 +2,23 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
-	accountdata "zcode2api/internal/server/account"
-	"zcode2api/internal/server/fault"
-	"zcode2api/internal/server/shared"
-	"zcode2api/internal/server/storage"
+
+	accountdata "zcode2api/internal/account"
+	settings "zcode2api/internal/config"
+	"zcode2api/internal/fault"
+	"zcode2api/internal/shared"
 )
+
+type profileEntry struct {
+	Key   string
+	Name  any
+	Until int64
+	Done  chan struct{}
+}
 
 func (a *App) accountLoginProvider(r shared.M) string {
 	return accountdata.LoginProvider(shared.Str(r["family"]), a.accountTokens(r))
@@ -28,24 +37,49 @@ func sameAccountSnapshot(current, snapshot shared.M) bool {
 		current["enc_tokens"] == snapshot["enc_tokens"] && current["device_mid"] == snapshot["device_mid"] && current["proxy_url"] == snapshot["proxy_url"]
 }
 
-// Serialize result application with credential replacement and disabling. An
-// old request must not mark a freshly authorized account as needing login.
-func (a *App) updateAccountStatusIfCurrent(snapshot, balance, fields shared.M) bool {
+var (
+	errAccountRemoved  = errors.New("账号已删除")
+	errAccountDisabled = errors.New("账号已停用")
+	errAccountChanged  = errors.New("账号已更新，请重新验证")
+	errBalanceStale    = errors.New("余额查询结果已失效，请重新刷新")
+)
+
+// Hold applyMu from this check through the write. Both successful and failed
+// checks must refer to the same credentials and balance generation.
+func (a *App) accountForUpdateLocked(snapshot, balance shared.M) (shared.M, error) {
+	current, err := a.readAccount(a.ctx, shared.Str(snapshot["id"]))
+	switch {
+	case err != nil:
+		return nil, err
+	case current == nil:
+		return nil, errAccountRemoved
+	case current["status"] == "disabled":
+		return current, errAccountDisabled
+	case !sameAccountSnapshot(current, snapshot):
+		return current, errAccountChanged
+	case balance != nil && !a.canApplyBalanceLocked(current, balance):
+		return current, errBalanceStale
+	}
+	return current, nil
+}
+
+func (a *App) updateAccountStatusIfCurrent(snapshot, balance, fields shared.M) (string, error) {
 	a.balances.applyMu.Lock()
 	defer a.balances.applyMu.Unlock()
-	id := shared.Str(snapshot["id"])
-	current := a.account(id)
-	if !sameAccountSnapshot(current, snapshot) || current["status"] == "disabled" || balance != nil && !a.canApplyBalanceLocked(current, balance) {
-		return false
+	current, err := a.accountForUpdateLocked(snapshot, balance)
+	status := shared.Str(current["status"])
+	if err != nil {
+		return status, err
 	}
+	id := shared.Str(snapshot["id"])
 	if err := a.persistAccountFields(id, fields); err != nil {
-		return false
+		return status, err
 	}
 	a.balances.markAppliedLocked(id, balance)
 	if fields["status"] == "needs_relogin" || fields["status"] == "web_only" {
 		a.invalidateBalanceLocked(id)
 	}
-	return true
+	return shared.Str(shared.First(fields["status"], status)), nil
 }
 
 func (a *App) encryptedTokenChanges(account, changes shared.M) (shared.M, error) {
@@ -73,12 +107,16 @@ func (a *App) saveLoginAccount(target, identity string, fields, tokens shared.M)
 	family := accountdata.LoginFamily(provider)
 	var account shared.M
 	if target != "" {
-		account = a.account(target)
+		var err error
+		account, err = a.readAccount(a.ctx, target)
+		if err != nil {
+			return nil, false, err
+		}
 		if account == nil || shared.Str(account["customer_id"]) != identity || a.accountLoginProvider(account) != provider {
 			return nil, false, fmt.Errorf("授权账号或登录渠道与原账号不一致，未更新凭据")
 		}
 	} else {
-		rows, err := storage.Query(a.db, "SELECT * FROM accounts WHERE family=? AND customer_id=? ORDER BY created_at", family, identity)
+		rows, err := a.queryRows(a.ctx, "SELECT * FROM accounts WHERE family=? AND customer_id=? ORDER BY created_at", family, identity)
 		if err != nil {
 			return nil, false, err
 		}
@@ -130,7 +168,8 @@ func (a *App) saveLoginAccount(target, identity string, fields, tokens shared.M)
 		return nil, false, err
 	}
 	a.invalidateBalanceLocked(id)
-	return a.account(id), true, nil
+	current, err := a.readAccount(a.ctx, id)
+	return current, true, err
 }
 
 func (a *App) verifyImportedAccount(ctx context.Context, account shared.M) shared.M {
@@ -148,12 +187,14 @@ func (a *App) verifyImportedAccount(ctx context.Context, account shared.M) share
 		}
 		result = shared.M{"ok": false, "status": "unverified", "reason": reason}
 		// A response for an older credential must not overwrite a later login.
-		if !a.updateAccountStatusIfCurrent(account, nil, shared.M{"last_error": reason}) {
-			result["status"], result["reason"] = a.account(id)["status"], "账号已更新，请在账号列表查看"
+		if status, updateErr := a.updateAccountStatusIfCurrent(account, nil, shared.M{"last_error": reason}); updateErr != nil {
+			result = failedVerification(status, updateErr)
+		} else {
+			result["status"] = status
 		}
 	}
 	result["id"] = id
-	if err != nil || result["status"] == "web_only" {
+	if (err != nil || result["status"] == "web_only") && result["status"] != nil && result["status"] != "disabled" {
 		a.scheduleNext(id, time.Second)
 	}
 	return result
@@ -197,7 +238,7 @@ func (a *App) refreshLoginProfile(ctx context.Context, r shared.M, tokens map[st
 	}
 	data := shared.Obj(res.JSON["data"])
 	profile := accountdata.LoginProfile(shared.Obj(data["user"]))
-	identity := shared.Str(accountdata.JwtPayload(tokens["zcode_jwt"])["user_id"])
+	identity := accountdata.LoginIdentity(tokens["zcode_jwt"])
 	if identity == "" || shared.Str(profile["user_id"]) != identity {
 		return nil
 	}
@@ -246,6 +287,10 @@ func (a *App) cachedPlatformName(r shared.M) any {
 	if name := profileName(shared.Obj(shared.Parse(tokens["provider_user_info"], nil))); name != nil {
 		return name
 	}
+	return jwtProfileName(tokens)
+}
+
+func jwtProfileName(tokens map[string]string) any {
 	for _, key := range []string{"business_token", "web_jwt", "zcode_jwt"} {
 		if name := profileName(accountdata.JwtPayload(tokens[key])); name != nil {
 			return name
@@ -283,7 +328,7 @@ func (a *App) platformName(ctx context.Context, r shared.M) any {
 			if name := profileName(profile); name != nil {
 				entry.Name = name
 			}
-			if current := a.account(id); a.sameLoginSession(r, current) {
+			if current, err := a.readAccount(ctx, id); err == nil && a.sameLoginSession(r, current) {
 				r, tokens = current, a.accountTokens(current)
 				a.mu.Lock()
 				entry.Key = profileCacheKey(current)
@@ -294,10 +339,8 @@ func (a *App) platformName(ctx context.Context, r shared.M) any {
 	if entry.Name != nil {
 		return entry.Name
 	}
-	for _, k := range []string{"business_token", "web_jwt", "zcode_jwt"} {
-		if entry.Name = profileName(accountdata.JwtPayload(tokens[k])); entry.Name != nil {
-			return entry.Name
-		}
+	if entry.Name = jwtProfileName(tokens); entry.Name != nil {
+		return entry.Name
 	}
 	if tokens["zcode_jwt"] != "" {
 		if res, err := a.businessCustomer(ctx, r); err == nil && res.OK {
@@ -312,7 +355,7 @@ func (a *App) platformName(ctx context.Context, r shared.M) any {
 }
 
 func (a *App) addPlatformNames(ctx context.Context, accounts []any) {
-	shared.ParallelFor(len(accounts), shared.AccountOperationConcurrency, func(i int) {
+	shared.ParallelFor(len(accounts), settings.AccountOperationConcurrency, func(i int) {
 		if ctx.Err() == nil {
 			r := shared.Obj(accounts[i])
 			r["platform_name"] = a.platformName(ctx, r)

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"zcode2api/internal/server/proxy"
+	"zcode2api/internal/proxy"
 )
 
 func TestManualProxyProbe(t *testing.T) {

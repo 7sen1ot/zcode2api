@@ -1,24 +1,19 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
+	"strconv"
 	"strings"
 	"time"
-	accountdata "zcode2api/internal/server/account"
-	captchasdk "zcode2api/internal/server/captcha"
-	settings "zcode2api/internal/server/config"
-	"zcode2api/internal/server/fault"
-	wire "zcode2api/internal/server/protocol"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
-	"zcode2api/internal/server/storage"
+
+	accountdata "zcode2api/internal/account"
+	captchasdk "zcode2api/internal/captcha"
+	settings "zcode2api/internal/config"
+	"zcode2api/internal/fault"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
 )
 
 func (a *App) AdminHandler() http.Handler {
@@ -81,7 +76,7 @@ func (a *App) AdminHandler() http.Handler {
 			writeJSON(w, 200, shared.M{"ok": true, "token": token, "expires_at": expiresAt})
 			return
 		}
-		if r.URL.Path == "/api/claims/discover" || r.URL.Path == "/api/claims/verification" || r.URL.Path == "/api/accounts/export" || r.URL.Path == "/api/accounts/import" || strings.HasPrefix(r.URL.Path, "/api/settings/update") {
+		if r.URL.Path == "/api/claims/discover" || r.URL.Path == "/api/claims/verification" || r.URL.Path == "/api/accounts/export" || r.URL.Path == "/api/accounts/import" || strings.HasPrefix(r.URL.Path, "/api/accounts/registration") || r.URL.Path == "/api/accounts/import-registration" || strings.HasPrefix(r.URL.Path, "/api/settings/update") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		result, status, e := a.adminRoute(r, b)
@@ -98,10 +93,12 @@ func (a *App) AdminHandler() http.Handler {
 				body["error_reason"], body["error_detail"] = fault.FailureReason(failure), fault.FailureDetail(failure)
 				if failure.Kind == "rate_limit" {
 					status = http.StatusTooManyRequests
+				} else if failure.LocalOnly && failure.Kind == "storage" {
+					status = http.StatusServiceUnavailable
 				}
 				if failure.RetryAfter > 0 {
 					body["retry_after_ms"] = failure.RetryAfter.Milliseconds()
-					w.Header().Set("Retry-After", fmt.Sprint(max(1, int(math.Ceil(failure.RetryAfter.Seconds())))))
+					w.Header().Set("Retry-After", fmt.Sprint(fault.RetryAfterSeconds(failure.RetryAfter)))
 				}
 			}
 			writeJSON(w, status, body)
@@ -142,10 +139,10 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		return wrap(ok, err)
 	case "GET /api/runtime-info":
 		cfg := a.config("host", "poll_interval_sec")
-		return shared.M{"web_port": a.webPort, "gateway_port": a.gatewayPort, "host": cfg["host"], "app_version": wire.ZCodeVersion(), "version": a.version, "inference_driver": settings.InferenceDriver, "backend": "go", "poll_interval_sec": cfg["poll_interval_sec"], "account_operation_concurrency": shared.AccountOperationConcurrency}, 200, nil
+		return shared.M{"web_port": a.webPort, "gateway_port": a.gatewayPort, "host": cfg["host"], "app_version": a.zcodeVersion(), "version": a.version, "inference_driver": settings.InferenceDriver, "backend": "go", "poll_interval_sec": cfg["poll_interval_sec"], "account_operation_concurrency": settings.AccountOperationConcurrency}, 200, nil
 	case "GET /api/accounts":
 		if r.URL.Query().Get("view") == "claims" {
-			rows, err := storage.QueryContext(ctx, a.db, "SELECT * FROM accounts ORDER BY created_at,id")
+			rows, err := a.queryRows(ctx, "SELECT * FROM accounts ORDER BY created_at,id")
 			if err != nil {
 				return wrap(nil, err)
 			}
@@ -157,35 +154,51 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 			return accounts, 200, nil
 		}
 		if r.URL.Query().Get("view") == "groups" {
-			return wrap(storage.Query(a.db, "SELECT id,label,customer_id,family,group_id,status FROM accounts ORDER BY created_at,id"))
+			return wrap(a.queryRows(ctx, "SELECT id,label,customer_id,family,group_id,status FROM accounts ORDER BY created_at,id"))
 		}
-		return shared.Arr(a.summary(ctx)["accounts"]), 200, nil
+		summary, err := a.summary(ctx)
+		return wrap(shared.Arr(summary["accounts"]), err)
 	case "POST /api/accounts/import-local":
 		return wrap(a.importLocal(ctx, b))
 	case "POST /api/accounts/export":
 		return a.exportAccounts(b)
 	case "POST /api/accounts/import":
-		return a.importAccounts(ctx, b)
+		return a.importAccountData(ctx, b["data"], b["group_id"], "file")
+	case "POST /api/accounts/import-registration":
+		return a.importRegistrationFiles(ctx, b)
+	case "POST /api/accounts/registration":
+		return a.startRegistration(b)
+	case "GET /api/accounts/registration":
+		return a.registrationStatus(), 200, nil
+	case "POST /api/accounts/registration/cancel":
+		return a.cancelRegistration(), 200, nil
 	case "POST /api/accounts/oauth/start":
 		provider := shared.Str(shared.Fallback(b["provider"], "bigmodel"))
 		if !accountdata.ValidLoginProvider(provider) {
 			return adminError(400, "provider 须为 zai_cn、zai 或 bigmodel")
 		}
 		if shared.Truth(b["account_id"]) {
-			target := a.account(shared.Str(b["account_id"]))
+			target, err := a.readAccount(ctx, shared.Str(b["account_id"]))
+			if err != nil {
+				return wrap(nil, err)
+			}
 			if target == nil || a.accountLoginProvider(target) != provider {
 				return adminError(400, "账号不存在或授权平台不匹配")
 			}
 		}
 		return wrap(a.startOAuth(ctx, provider, shared.Str(b["account_id"]), true))
 	case "GET /api/accounts/oauth/pending":
-		return a.pendingFlows(), 200, nil
+		return wrap(a.pendingFlows(ctx))
 	case "GET /api/accounts/oauth/watch":
-		notified := []any{}
-		for _, v := range a.rows("SELECT * FROM oauth_flows WHERE status IN ('done','failed','expired') AND noticed_at IS NULL AND updated_at>=? ORDER BY updated_at DESC LIMIT 20", shared.NowMS()-15*60000) {
-			notified = append(notified, publicFlow(shared.Obj(v)))
+		notified, err := a.queryRows(ctx, "SELECT * FROM oauth_flows WHERE status IN ('done','failed','expired') AND noticed_at IS NULL AND updated_at>=? ORDER BY updated_at DESC LIMIT 20", shared.NowMS()-15*60000)
+		if err != nil {
+			return wrap(nil, err)
 		}
-		return shared.M{"pending": a.pendingFlows(), "notified": notified}, 200, nil
+		for i, v := range notified {
+			notified[i] = publicFlow(shared.Obj(v))
+		}
+		pending, err := a.pendingFlows(ctx)
+		return wrap(shared.M{"pending": pending, "notified": notified}, err)
 	case "POST /api/accounts/oauth/ack":
 		ids := shared.Arr(b["flow_ids"])
 		n := 0
@@ -200,64 +213,30 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return shared.M{"ok": true, "acked": n}, 200, nil
 	case "GET /api/dashboard":
-		hours := int64(0)
-		if raw := r.URL.Query().Get("hours"); raw != "" && raw != "all" {
-			var err error
-			hours, err = logInteger(r, "hours", 0)
-			if err != nil || (hours != 24 && hours != 168 && hours != 720) {
-				return adminError(400, "统计时间范围无效")
-			}
-		}
-		until := shared.NowMS()
-		_, offset := time.UnixMilli(until).In(time.Local).Zone()
-		cacheTrend, breakdown := a.usageChartRows(ctx, until-86400000, until, "%Y-%m-%dT%H:00:00")
-		cache := shared.M{"cached_tokens": float64(0), "input_tokens": float64(0)}
-		for _, value := range cacheTrend {
-			row := shared.Obj(value)
-			cache["cached_tokens"] = shared.Num(cache["cached_tokens"]) + shared.Num(row["cached_tokens"])
-			cache["input_tokens"] = shared.Num(cache["input_tokens"]) + shared.Num(row["tin"])
-		}
-		usageColumns := "COALESCE(SUM(tokens_in),0) input_tokens,COALESCE(SUM(tokens_out),0) output_tokens," + summedUsageTokens + " total_tokens"
-		usage := firstRow(a.rowsContext(ctx, "SELECT "+usageColumns+",COALESCE(SUM(ts>?),0) busy_total,COALESCE(SUM(ts>? AND status='busy'),0) busy_count FROM usage_log", until-86400000, until-86400000))
-		if usage == nil {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			return nil, 0, errors.New("无法读取用量汇总")
-		}
-		busy := shared.M{"total": usage["busy_total"], "busy": usage["busy_count"]}
-		delete(usage, "busy_total")
-		delete(usage, "busy_count")
-		period := usage
-		if hours > 0 {
-			period = firstRow(a.rowsContext(ctx, "SELECT "+usageColumns+" FROM usage_log WHERE ts>=? AND ts<=?", until-hours*3600000, until))
-		}
-		result := shared.M{
-			"busy_24h":        busy,
-			"cache_24h":       cache,
-			"cache_trend_24h": shared.M{"hours": 24, "time_unit": "hour", "range_start": until - 86400000, "range_end": until, "utc_offset_minutes": offset / 60, "byHour": cacheTrend, "breakdown": breakdown},
-			"usage_total":     usage,
-			"usage_period":    shared.Merge(period, shared.M{"hours": hours}),
-		}
-		if r.URL.Query().Get("view") == "overview" {
-			result["summary"] = a.accountOverview(ctx, until)
-			return result, 200, nil
-		}
-		result["summary"] = a.summary(ctx)
-		groups := a.groups()
-		result["groups"], result["default_chain"] = groups, defaultGroupChain(groups)
-		return result, 200, nil
+		return a.dashboard(r)
 	case "GET /api/claims/discover":
 		query := r.URL.Query()
 		return wrap(a.discover(ctx, query.Get("account_id"), query.Get("scope") == "daily", query.Get("cached_only") == "1"))
 	case "GET /api/claims/verification":
 		query := r.URL.Query()
+		batch := shared.M{"batch_id": query.Get("batch_id")}
+		if _, present := query["batch_account_index"]; present {
+			index, err := strconv.Atoi(query.Get("batch_account_index"))
+			if err != nil {
+				return adminError(400, "batch_account_index 无效")
+			}
+			batch["batch_account_index"] = index
+		}
+		if err := captchasdk.ValidateClaimVerification(batch); err != nil {
+			return adminError(400, err.Error())
+		}
+		ctx = claimBatchProxyContext(ctx, batch)
 		return wrap(a.claimVerification(ctx, query.Get("account_id"), query.Get("plan_id"), query.Get("config_only") == "1"))
 	case "POST /api/claims/verification/cancel":
 		session := a.cancelClaimVerification(shared.Str(b["verification_session"]))
 		return ok, 200, a.logBrowserClaimVerification(session, b)
 	case "GET /api/claims/schedule":
-		return a.dailyClaimSchedule(), 200, nil
+		return wrap(a.dailyClaimSchedule())
 	case "POST /api/claims/claim":
 		if !shared.Truth(b["account_id"]) || !shared.Truth(b["plan_id"]) {
 			return adminError(400, "缺少 account_id / plan_id")
@@ -272,14 +251,18 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return wrap(v, e)
 	case "POST /api/claims/auto-run":
-		return wrap(a.autoClaim(ctx, shared.Truth(b["dry_run"])))
+		return wrap(a.runClaimBatch(ctx, shared.Truth(b["dry_run"]), time.Time{}))
 	case "GET /api/claims/history":
-		rows := a.rows("SELECT c.*,a.label account_label FROM claim_log c LEFT JOIN accounts a ON a.id=c.account_id ORDER BY c.ts DESC LIMIT ?", limitQuery(r, 100, 500))
+		rows, err := a.queryRows(ctx, "SELECT c.*,a.label account_label FROM claim_log c LEFT JOIN accounts a ON a.id=c.account_id ORDER BY c.ts DESC LIMIT ?", limitQuery(r, 100, 500))
+		if err != nil {
+			return wrap(nil, err)
+		}
 		for _, value := range rows {
 			row := shared.Obj(value)
 			row["error_detail"] = shared.Parse(row["error_detail"], nil)
 			if !shared.Truth(row["ok"]) {
-				row["error_reason"] = fault.FailureReason(loggedFailure(shared.Str(row["code"]), shared.Str(row["message"]), row["error_detail"]))
+				failure := fault.LoggedFailure(shared.Str(row["code"]), shared.Str(row["message"]), row["error_detail"])
+				row["error_reason"] = fault.FailureReason(failure)
 			}
 		}
 		return rows, 200, nil
@@ -309,7 +292,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		if r.URL.Query().Get("details") == "1" {
 			return wrap(a.groupDetails(ctx))
 		}
-		return a.groups(), 200, nil
+		return wrap(a.groups(ctx))
 	case "POST /api/groups":
 		fields, err := groupConfig(b, true)
 		if err != nil {
@@ -329,13 +312,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return a.updateStatus(), 202, nil
 	case "GET /api/settings":
-		a.configMu.RLock()
-		out := shared.M{"overrides": a.overrides}
-		shared.CopyFields(out, a.cfg, strings.Fields(settings.EditableSettings+" web_port gateway_port")...)
-		a.configMu.RUnlock()
-		out["inference_driver"] = settings.InferenceDriver
-		out["zcode_fingerprint_version"] = wire.ZCodeVersion()
-		return out, 200, nil
+		return a.publicSettings()
 	case "GET /api/settings/captcha/runtime", "POST /api/settings/captcha/browser/install":
 		install := r.Method == "POST"
 		downloadBrowser, valid := b["install_browser"].(bool)
@@ -402,62 +379,13 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return result, 200, nil
 	case "PUT /api/settings":
-		if e := settings.ValidateSettings(b); e != nil {
-			return adminError(400, e.Error())
-		}
-		a.configMu.Lock()
-		over := shared.Clone(a.overrides)
-		next := shared.Clone(a.cfg)
-		for k := range strings.FieldsSeq(settings.EditableSettings) {
-			v, present := b[k]
-			if !present {
-				continue
-			}
-			v = settings.MergeOverride(k, next[k], v)
-			over[k] = v
-			next[k] = v
-		}
-		if _, err := wire.NewSystemTemplate(shared.Str(next["zcode_template_mode"]), shared.Str(next["zcode_subagent_template"])); err != nil {
-			a.configMu.Unlock()
-			return adminError(400, err.Error())
-		}
-		if e := routing.ValidateOutboundProxy(next["outbound_proxy"]); e != nil {
-			a.configMu.Unlock()
-			return adminError(400, e.Error())
-		}
-		proxyChanged := shared.JSON(next["outbound_proxy"]) != shared.JSON(a.cfg["outbound_proxy"])
-		captchaChanged := proxyChanged || shared.JSON(shared.Obj(next["http"])["captcha"]) != shared.JSON(shared.Obj(a.cfg["http"])["captcha"])
-		claimScheduleChanged := shared.JSON(next["daily_claim_time"]) != shared.JSON(a.cfg["daily_claim_time"]) || shared.JSON(next["daily_claim_enabled"]) != shared.JSON(a.cfg["daily_claim_enabled"])
-		logRetentionChanged := shared.Integer(next["usage_log_retention_days"]) != shared.Integer(a.cfg["usage_log_retention_days"])
-		if e := a.setSetting("config_overrides", over); e != nil {
-			a.configMu.Unlock()
-			return ok, 200, e
-		}
-		a.cfg, a.overrides = next, over
-		a.configMu.Unlock()
-		a.notifyAvailable()
-		if b["poll_concurrency"] != nil {
-			shared.Wake(a.pollWake)
-		}
-		if captchaChanged {
-			a.resetCaptchaCache()
-		}
-		if proxyChanged {
-			a.resetOutboundProxies()
-		}
-		if claimScheduleChanged || captchaChanged {
-			a.rescheduleClaims()
-		}
-		if logRetentionChanged {
-			shared.Wake(a.usageLogCleanupWake)
-		}
-		if b["daily_claim_enabled"] != nil || b["daily_claim_time"] != nil {
-			return shared.M{"ok": true, "claim_schedule": a.dailyClaimSchedule()}, 200, nil
-		}
-		return ok, 200, nil
+		return a.saveSettings(b)
 	}
 	if strings.HasPrefix(p, "/api/accounts/oauth/status/") && method == "GET" {
-		row := a.row("SELECT * FROM oauth_flows WHERE flow_id=?", strings.TrimPrefix(p, "/api/accounts/oauth/status/"))
+		row, err := a.queryRow(ctx, "SELECT * FROM oauth_flows WHERE flow_id=?", strings.TrimPrefix(p, "/api/accounts/oauth/status/"))
+		if err != nil {
+			return wrap(nil, err)
+		}
 		if row == nil {
 			return adminError(404, "授权流程不存在")
 		}
@@ -471,7 +399,11 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
-			if r := a.row("SELECT status FROM oauth_flows WHERE flow_id=?", id); shared.Str(r["status"]) == "exchanging" {
+			row, err := a.queryRow(ctx, "SELECT status FROM oauth_flows WHERE flow_id=?", id)
+			if err != nil {
+				return wrap(nil, err)
+			}
+			if row["status"] == "exchanging" {
 				return adminError(409, "正在处理授权结果，无法取消")
 			}
 		}
@@ -480,27 +412,19 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 	if strings.HasPrefix(p, "/api/accounts/") {
 		parts := strings.Split(strings.TrimPrefix(p, "/api/accounts/"), "/")
 		id := parts[0]
-		account := a.account(id)
+		account, err := a.readAccount(ctx, id)
+		if err != nil {
+			return wrap(nil, err)
+		}
 		if account == nil {
 			return adminError(404, "账号不存在")
 		}
 		if len(parts) == 1 {
 			switch method {
 			case "DELETE":
-				e := a.exec("DELETE FROM accounts WHERE id=?", id)
-				if e != nil {
-					return nil, 500, e
+				if err := a.deleteAccount(ctx, id); err != nil {
+					return nil, 500, err
 				}
-				_ = a.exec("DELETE FROM quota_snapshots WHERE account_id=?", id)
-				a.mu.Lock()
-				delete(a.pollDue, id)
-				delete(a.jars, id)
-				delete(a.states, id)
-				delete(a.profiles, id)
-				delete(a.reauth, id)
-				a.notifyAvailableLocked()
-				a.mu.Unlock()
-				_ = os.Remove(filepath.Join(a.data, "cookies", id+".json"))
 				return ok, 200, nil
 			case "PATCH":
 				fields := shared.M{}
@@ -577,140 +501,4 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 	}
 	return adminError(404, "接口不存在")
-}
-
-func (a *App) pendingFlows() []any {
-	out := []any{}
-	for _, v := range a.rows("SELECT * FROM oauth_flows WHERE status='pending' AND expires_at>? ORDER BY created_at DESC", shared.NowMS()) {
-		out = append(out, publicFlow(shared.Obj(v)))
-	}
-	return out
-}
-
-func percentiles(values []float64) shared.M {
-	if len(values) == 0 {
-		return nil
-	}
-	sort.Float64s(values)
-	return shared.M{"p50": values[len(values)/2], "p95": values[min(len(values)-1, int(float64(len(values))*0.95))]}
-}
-
-func (a *App) usageTTFTPercentiles(ctx context.Context, since, until int64) (shared.M, error) {
-	rows, err := a.db.QueryContext(ctx, "SELECT ttft_ms FROM usage_log WHERE ts>=? AND ts<=? AND status='success' AND ttft_ms IS NOT NULL", since, until)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	// Percentiles need only numbers, not a map and a second row collection per sample.
-	values := []float64{}
-	var value any
-	for rows.Next() {
-		if err := rows.Scan(&value); err != nil {
-			return nil, err
-		}
-		if b, ok := value.([]byte); ok {
-			value = string(b)
-		}
-		values = append(values, shared.Num(value))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	return percentiles(values), nil
-}
-
-func (a *App) usageChartRows(ctx context.Context, since, until int64, format string) ([]any, []any) {
-	rows := a.rowsContext(ctx, "SELECT strftime('"+format+"',u.ts/1000,'unixepoch','localtime') bucket,u.model,u.key_id,k.name key_name,COUNT(*) reqs,COALESCE(SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END),0) ok,COALESCE(SUM(u.tokens_in),0) tin,COALESCE(SUM(u.tokens_out),0) tout,COALESCE(SUM(u.cache_read),0) cached_tokens,COALESCE(SUM(u.tokens_reasoning),0) treason,COALESCE(SUM(u.ttft_ms),0) ttft_total,COUNT(u.ttft_ms) ttft_count FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY bucket,u.model,u.key_id ORDER BY bucket,u.model,u.key_id", since, until)
-	byHour, breakdown := []any{}, []any{}
-	var bucket shared.M
-	for _, value := range rows {
-		row := shared.Obj(value)
-		if bucket == nil || bucket["bucket"] != row["bucket"] {
-			bucket = shared.M{"bucket": row["bucket"]}
-			byHour = append(byHour, bucket)
-		}
-		for _, field := range []string{"reqs", "ok", "tin", "tout", "cached_tokens", "treason", "ttft_total", "ttft_count"} {
-			bucket[field] = shared.Num(bucket[field]) + shared.Num(row[field])
-		}
-		if tokens := shared.Num(row["tin"]) + shared.Num(row["tout"]); tokens > 0 {
-			breakdown = append(breakdown, shared.M{"bucket": row["bucket"], "model": row["model"], "key_id": row["key_id"], "key_name": row["key_name"], "tokens": tokens})
-		}
-	}
-	for _, value := range byHour {
-		row := shared.Obj(value)
-		row["avg_ttft"] = nil
-		if count := shared.Num(row["ttft_count"]); count > 0 {
-			row["avg_ttft"] = shared.Num(row["ttft_total"]) / count
-		}
-		delete(row, "ttft_total")
-		delete(row, "ttft_count")
-	}
-	return byHour, breakdown
-}
-
-func (a *App) usageStats(r *http.Request) shared.M {
-	ctx := r.Context()
-	readRows := func(q string, args ...any) []any { return a.rowsContext(ctx, q, args...) }
-	hours := shared.Num(r.URL.Query().Get("hours"))
-	if hours <= 0 {
-		hours = 24
-	}
-	hours = min(720, hours)
-	until := shared.NowMS()
-	since := until - int64(hours*3600000)
-	_, offset := time.UnixMilli(until).In(time.Local).Zone()
-	unit, format := "hour", "%Y-%m-%dT%H:00:00"
-	if hours > 24 {
-		unit, format = "day", "%Y-%m-%d"
-	}
-	byHour, breakdown := a.usageChartRows(ctx, since, until, format)
-	ttft, err := a.usageTTFTPercentiles(ctx, since, until)
-	if err != nil && ctx.Err() == nil {
-		a.log.Printf("database query: %v", err)
-	}
-	return shared.M{
-		"hours":              hours,
-		"time_unit":          unit,
-		"range_start":        since,
-		"range_end":          until,
-		"utc_offset_minutes": offset / 60,
-		"byHour":             byHour,
-		"breakdown":          breakdown,
-		"byModel":            readRows("SELECT model,COUNT(*) reqs,COALESCE(SUM(tokens_in),0) tin,COALESCE(SUM(tokens_out),0) tout,COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) ok FROM usage_log WHERE ts>=? AND ts<=? GROUP BY model ORDER BY reqs DESC", since, until),
-		"byKey":              readRows("SELECT k.name,u.key_id,COUNT(*) reqs,"+summedUsageTokens+" tokens FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.key_id ORDER BY reqs DESC", since, until),
-		"byAccount":          readRows("SELECT a.label,u.account_id,COUNT(*) reqs,SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END) ok,SUM(CASE WHEN u.status='busy' THEN 1 ELSE 0 END) busy,"+summedUsageTokens+" tokens FROM usage_log u LEFT JOIN accounts a ON a.id=u.account_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.account_id ORDER BY reqs DESC", since, until),
-		"byStatus":           readRows("SELECT status,COUNT(*) n FROM usage_log WHERE ts>=? AND ts<=? GROUP BY status", since, until),
-		"ttft":               ttft,
-	}
-}
-
-func (a *App) performance(limit int) shared.M {
-	rows := a.rows("SELECT timings FROM usage_log WHERE timings IS NOT NULL ORDER BY id DESC LIMIT ?", limit)
-	for _, value := range rows {
-		row := shared.Obj(value)
-		row["timings"] = shared.Parse(row["timings"], nil)
-	}
-	metrics := shared.M{}
-	for _, stage := range strings.Fields("prepare_ms queue_ms retry_ms ttft_ms upstream_ttft_ms first_reasoning_ms first_text_ms generation_ms total_ms") {
-		xs := []float64{}
-		for _, v := range rows {
-			m := shared.Obj(shared.Obj(v)["timings"])
-			if m[stage] != nil {
-				xs = append(xs, shared.Num(m[stage]))
-			}
-		}
-		m := shared.Merge(shared.M{"samples": len(xs), "avg": nil, "p50": nil, "p95": nil}, percentiles(xs))
-		if len(xs) > 0 {
-			sum := float64(0)
-			for _, v := range xs {
-				sum += v
-			}
-			m["avg"] = int(sum/float64(len(xs)) + 0.5)
-		}
-		metrics[stage] = m
-	}
-	return shared.M{"requests": len(rows), "metrics": metrics, "note": "新记录从网关入口计时，历史记录从协议准备完成后计时。prepare_ms 包含请求解析、历史恢复和工具准备。upstream_ttft_ms 从本次模型派发到首次输出，包含网络往返。首输出包括思考与工具调用。"}
 }

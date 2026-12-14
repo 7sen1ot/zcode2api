@@ -14,6 +14,7 @@ const claimDay = (at = Date.now()) => new Date(Number(at) + 8 * 3600000).toISOSt
 let claimResults = { day: '', items: new Map() };
 const claimPhaseLabels = {
   queued: '等待领取…',
+  automatic: '自动验证与领取…',
   config: '读取配置…',
   waiting: '等待验证…',
   preparing: '准备验证…',
@@ -420,7 +421,7 @@ function pageClaims(main) {
       button.textContent = label;
       button.setAttribute('aria-label', `${label} · ${name}`);
       button.setAttribute('aria-busy', String(!!entry));
-      skip.hidden = !entry || entry.controller.signal.aborted || !['waiting', 'preparing', 'verifying'].includes(entry.phase);
+      skip.hidden = !entry || entry.controller.signal.aborted || !['automatic', 'waiting', 'preparing', 'verifying'].includes(entry.phase);
       skip.textContent = entry?.batchId ? '跳过账号' : '取消验证';
       skip.setAttribute('aria-label', `${entry?.batchId ? '跳过' : '取消验证'} · ${name}`);
       const message = entry ? entry.feedback : needsVerification ? result.message || '等待浏览器验证' : result && !result.ok ? claimResultMessage(result) : '';
@@ -559,11 +560,11 @@ function pageClaims(main) {
     syncBusy();
   }
 
-  function enqueueClaim(job, batchId = '') {
+  function enqueueClaim(job, batchId = '', batchAccountIndex) {
     const key = claimJobKey(job);
     const existing = pendingClaims.get(key);
     if (existing) return existing.promise;
-    const entry = { job, key, batchId, day: claimDay(), phase: 'queued', feedback: '', controller: new AbortController() };
+    const entry = { job, key, batchId, batchAccountIndex, day: claimDay(), phase: 'queued', feedback: '', controller: new AbortController() };
     entry.promise = new Promise(resolve => { entry.resolve = resolve; });
     pendingClaims.set(key, entry);
     claimQueue.push(entry);
@@ -614,7 +615,9 @@ function pageClaims(main) {
 
   async function runClaim(entry) {
     const { job, controller: { signal } } = entry;
-    let config, result;
+    let config, result, manualVerification = false;
+    const batch = { batch_id: entry.batchId };
+    if (entry.batchId && Number.isInteger(entry.batchAccountIndex)) batch.batch_account_index = entry.batchAccountIndex;
     const diagnostic = {};
     const releaseConfig = (value = config, outcome) => {
       if (value === config) config = null;
@@ -623,7 +626,7 @@ function pageClaims(main) {
     };
     const readConfig = async forVerification => {
       if (!claimActive(entry)) return;
-      const query = new URLSearchParams(job);
+      const query = new URLSearchParams({ ...job, ...batch });
       if (!forVerification) query.set('config_only', '1');
       setClaimPhase(entry, forVerification ? 'preparing' : 'config');
       const fresh = await api('/api/claims/verification?' + query, { cache: 'no-store' });
@@ -633,6 +636,15 @@ function pageClaims(main) {
     };
 
     try {
+      setClaimPhase(entry, 'automatic');
+      result = await api('/api/claims/claim', {
+        method: 'POST', body: { ...job, ...batch, auto_verify: true }, signal, timeout: 300000,
+      });
+      // An uncertain submission must be reconciled, never retried with another ticket here.
+      if (!claimActive(entry) || !claimNeedsVerification(result) || result.requires_confirmation) return;
+      manualVerification = true;
+      result = null;
+      setClaimPhase(entry, 'waiting', '自动验证未完成，准备人工验证');
       await readConfig(false);
       if (!claimActive(entry)) return;
       let ticket = {};
@@ -658,22 +670,22 @@ function pageClaims(main) {
       }
       if (!ticket || !claimActive(entry)) return;
       setClaimPhase(entry, 'submitting');
-      const body = { ...job, ...ticket, batch_id: entry.batchId, verification_diagnostics: diagnostic };
+      const body = { ...job, ...ticket, ...batch, verification_diagnostics: diagnostic };
       result = await api('/api/claims/claim', { method: 'POST', body });
       if (result && !result.ok && ticket.captcha_verify_param && result.httpStatus > 0) {
         result = { ...result, message: 'ZCode 领取失败：' + claimResultMessage(result), manualVerificationFailed: true };
       }
-      if (result && !result.ok && (claimNeedsVerification(result) || result.retry_after_ms > 0 || ['auth', 'account_risk', 'network', 'rate_limit'].includes(result.failure_kind))) {
-        cancelClaimEntries(other => other !== entry && other.job.account_id === job.account_id, '等待重新领取');
-      }
     } catch (error) {
       if (claimActive(entry)) {
-        const requiresVerification = (entry.phase !== 'submitting' && !!config?.enabled) || claimNeedsVerification(manualClaimResults().get(entry.key));
-        result = { ok: false, code: error.code, message: error.message, error_reason: error.error_reason, error_detail: error.error_detail, http_status: error.http_status, gateway_status: error.status, requires_verification: requiresVerification, manualVerificationFailed: true };
+        const requiresVerification = manualVerification || claimNeedsVerification(manualClaimResults().get(entry.key));
+        result = { ok: false, code: error.code, message: error.message, error_reason: error.error_reason, error_detail: error.error_detail, http_status: error.http_status, gateway_status: error.status, requires_verification: requiresVerification, manualVerificationFailed: manualVerification };
       }
     } finally {
       result ||= cancelResult(entry);
       releaseConfig(config, entry.phase === 'submitting' ? undefined : result);
+      if (result && !result.ok && (claimNeedsVerification(result) || result.retry_after_ms > 0 || ['auth', 'account_risk', 'network', 'rate_limit'].includes(result.failure_kind))) {
+        cancelClaimEntries(other => other !== entry && other.job.account_id === job.account_id, '等待重新领取');
+      }
       recordClaimResult(entry, result);
       claimRunning = false;
       pendingClaims.delete(entry.key);
@@ -749,13 +761,16 @@ function pageClaims(main) {
     try {
       let claimed = 0, confirmed = 0, alreadyClaimed = 0, needsVerification = 0, failed = 0, canceled = 0;
       const blockedAccounts = new Set();
+      const accountOrder = new Map();
       for (const job of queued) {
         let result = { canceled: true };
         if (active() && !batchStopped && !blockedAccounts.has(job.account_id)) {
           const index = visiblePreviews().filter(preview => claimablePlans(preview).length).findIndex(preview => preview.account_id === job.account_id);
           const targetPage = Math.floor(Math.max(0, index) / pageSize) + 1;
           if (targetPage !== page) { page = targetPage; paint(); }
-          result = await enqueueClaim(job, batchId);
+          // Count each attempted account once, regardless of its cards, result or manual fallback.
+          if (!accountOrder.has(job.account_id)) accountOrder.set(job.account_id, accountOrder.size);
+          result = await enqueueClaim(job, batchId, accountOrder.get(job.account_id));
         }
         if (result && !result.ok && (result.skipped || claimNeedsVerification(result) || result.requires_confirmation || result.retry_after_ms > 0 || ['auth', 'account_risk', 'network', 'rate_limit'].includes(result.failure_kind))) {
           blockedAccounts.add(job.account_id);

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"zcode2api/internal/server/protocol"
+	"zcode2api/internal/protocol"
 )
 
 const fixtureModel = protocol.ModelGLM54

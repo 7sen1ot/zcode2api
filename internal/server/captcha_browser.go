@@ -11,12 +11,13 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-	captchasdk "zcode2api/internal/server/captcha"
-	"zcode2api/internal/server/fault"
-	childproc "zcode2api/internal/server/process"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
-	"zcode2api/internal/server/storage"
+
+	captchasdk "zcode2api/internal/captcha"
+	"zcode2api/internal/fault"
+	"zcode2api/internal/platform"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
+	"zcode2api/internal/storage"
 )
 
 const claimBrowserWarmup = 3 * time.Minute
@@ -25,7 +26,7 @@ const claimBrowserIdle = 30 * time.Second
 
 const claimBrowserLaunchTimeout = time.Minute
 
-// A cold browser can try native, then Playwright, before SDK verification starts.
+// Reserve browser startup time separately from SDK verification.
 const claimBrowserStartupBudget = 2*claimBrowserLaunchTimeout + 10*time.Second
 
 func captchaOperationTimeout(options shared.M, purpose string) time.Duration {
@@ -99,7 +100,7 @@ func (a *App) acquireClaimCaptchaSlot(ctx context.Context, background bool) (fun
 }
 
 func (a *App) browserParameters(options shared.M) shared.M {
-	return shared.M{"root": a.root, "module_path": a.captchaModulePath(shared.Str(options["jsdom_path"])), "playwright_path": shared.Str(options["playwright_path"]), "driver_path": filepath.Join(a.data, "tools", "playwright"), "browser_cache": filepath.Join(a.data, "tools", "chromium"), "browser_path": shared.Str(options["browser_path"]), "browser_backend": shared.Str(options["browser_backend"]), "browser_headless": options["browser_headless"], "browser_display": shared.Str(options["browser_display"]), "browser_launch_timeout_ms": claimBrowserLaunchTimeout.Milliseconds()}
+	return shared.M{"root": a.root, "module_path": a.captchaModulePath(shared.Str(options["jsdom_path"])), "playwright_path": shared.Str(options["playwright_path"]), "driver_path": filepath.Join(a.data, "tools", "playwright"), "browser_cache": filepath.Join(a.data, "tools", "chromium"), "browser_path": shared.Str(options["browser_path"]), "browser_backend": shared.Str(options["browser_backend"]), "browser_headless": options["browser_headless"], "browser_display": shared.Str(options["browser_display"]), "browser_launch_timeout_ms": claimBrowserLaunchTimeout.Milliseconds(), "solve_slider": true}
 }
 
 func (a *App) writeCaptchaRuntime(name string, source []byte) (string, error) {
@@ -117,10 +118,16 @@ func (a *App) writeCaptchaRuntime(name string, source []byte) (string, error) {
 }
 
 func (a *App) browserHelper() (string, error) {
+	if _, err := a.writeCaptchaRuntime("captcha.cjs", captchasdk.CaptchaRuntime); err != nil {
+		return "", err
+	}
 	return a.writeCaptchaRuntime("captcha_browser.cjs", captchasdk.CaptchaBrowserRuntime)
 }
 
 func (a *App) runBrowserCaptcha(ctx context.Context, options, parameters shared.M) (result shared.M, err error) {
+	// Claim verification and prewarming always run headless; shared settings
+	// still apply to registration and runtime inspection.
+	options = shared.Merge(options, shared.M{"browser_backend": "playwright", "browser_headless": true, "browser_display": ""})
 	manager := a.claimBrowserForContext(ctx)
 	manager.mu.Lock()
 	if ctx.Err() != nil || a.ctx.Err() != nil {
@@ -169,6 +176,7 @@ func (a *App) runBrowserCaptcha(ctx context.Context, options, parameters shared.
 		}
 	}()
 	parameters = shared.Merge(a.browserParameters(options), parameters)
+	parameters["headless_only"] = true
 	parameters["browser_profiles"] = process.profileDir
 	if _, err = io.WriteString(process.input, shared.JSON(parameters)+"\n"); err != nil {
 		return nil, err
@@ -199,9 +207,15 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 	if _, err = a.writeCaptchaRuntime("captcha_native.cjs", captchasdk.CaptchaNativeRuntime); err != nil {
 		return nil, err
 	}
+	if _, err = a.writeCaptchaRuntime("captcha_slider.cjs", captchasdk.CaptchaSliderRuntime); err != nil {
+		return nil, err
+	}
+	if _, err = a.writeCaptchaRuntime("captcha_slider.py", captchasdk.CaptchaSliderOCR); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(a.ctx)
 	command := exec.CommandContext(ctx, node, helper)
-	childproc.PrepareBrowserProcess(command)
+	platform.PrepareBrowserProcess(command)
 	command.Stderr = io.Discard
 	input, err := command.StdinPipe()
 	if err != nil {
@@ -232,7 +246,7 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 			select {
 			case <-exited:
 			default:
-				childproc.KillBrowserProcess(command)
+				platform.KillBrowserProcess(command)
 			}
 		})
 		return nil
@@ -340,31 +354,6 @@ func (a *App) claimBrowserWindow(until time.Time) {
 	}
 }
 
-func (a *App) warmClaimBrowser(ctx context.Context, options shared.M, due time.Time) error {
-	a.claimBrowserWindow(due.Add(dailyClaimRecoveryWindow))
-	ctx, cancel := context.WithTimeout(ctx, claimBrowserStartupBudget)
-	defer cancel()
-	release, acquired := a.acquireClaimCaptchaSlot(ctx, true)
-	if !acquired {
-		return &fault.Failure{Kind: "server", Code: "captcha_browser_timeout", Message: "等待浏览器准备超时", Retryable: true}
-	}
-	defer release()
-	result, err := a.runBrowserCaptcha(ctx, options, shared.M{"action": "warm"})
-	if ctx.Err() != nil {
-		return &fault.Failure{Kind: "server", Code: "captcha_browser_timeout", Message: "等待浏览器准备超时", Retryable: true}
-	}
-	code := shared.Str(shared.Fallback(result["code"], "captcha_browser_launch_failed"))
-	if err != nil {
-		code = "captcha_browser_launch_failed"
-	}
-	if err != nil || !shared.Truth(result["ok"]) {
-		reason := shared.Str(result["browser_launch_reason"])
-		retryable := code == "captcha_browser_launch_failed" && reason != "sandbox" && reason != "system_library" && reason != "executable_missing"
-		return &fault.Failure{Kind: "server", Code: code, Message: fault.ConciseFailureMessage(&fault.Failure{Code: code}), Retryable: retryable, Detail: shared.M{"stage": "browser_launch", "browser_launch_reason": reason, "fallback_code": result["fallback_code"]}}
-	}
-	return nil
-}
-
 // Prepare the first account without requesting a verification ticket or card.
 func (a *App) prepareScheduledClaimBrowser(parent context.Context, due time.Time) error {
 	ctx, cancel := context.WithDeadline(parent, due.Add(-5*time.Second))
@@ -390,7 +379,7 @@ func (a *App) prepareScheduledClaimBrowser(parent context.Context, due time.Time
 		if a.accountTokens(account)["zcode_jwt"] == "" {
 			continue
 		}
-		return a.prepareClaimBrowser(ctx, options, account)
+		return a.prepareClaimBrowser(claimBatchAccountProxyContext(ctx, 0), options, account)
 	}
 	return nil
 }
@@ -398,7 +387,7 @@ func (a *App) prepareScheduledClaimBrowser(parent context.Context, due time.Time
 func (a *App) prepareClaimBrowser(parent context.Context, options, account shared.M) error {
 	ctx, cancel := context.WithTimeout(parent, captchaOperationTimeout(options, captchasdk.CaptchaPurposeScheduledClaim))
 	defer cancel()
-	ctx, release, err := a.pinOutboundProxy(ctx, account)
+	ctx, release, err := a.pinClaimOutboundProxy(ctx, account)
 	if err != nil {
 		return err
 	}
@@ -469,5 +458,5 @@ func (a *App) pinScheduledClaimProxy(ctx context.Context, account shared.M) (con
 		}
 		prepared.release()
 	}
-	return a.pinOutboundProxy(ctx, account)
+	return a.pinClaimOutboundProxy(ctx, account)
 }

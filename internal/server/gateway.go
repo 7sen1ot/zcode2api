@@ -7,14 +7,15 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
-	settings "zcode2api/internal/server/config"
-	"zcode2api/internal/server/fault"
-	wire "zcode2api/internal/server/protocol"
-	"zcode2api/internal/server/shared"
+
+	accountdata "zcode2api/internal/account"
+	settings "zcode2api/internal/config"
+	"zcode2api/internal/fault"
+	wire "zcode2api/internal/protocol"
+	"zcode2api/internal/shared"
 )
 
 func (a *App) GatewayHandler() http.Handler {
@@ -148,10 +149,10 @@ func (a *App) models(ctx context.Context, k, aliases shared.M) ([]shared.M, erro
 	wildcard := false
 	for _, pool := range pools {
 		for _, account := range pool.accounts {
-			models := shared.Arr(shared.Parse(account.row["capabilities"], nil))
+			models := accountdata.AccountModels(account.row)
 			wildcard = wildcard || len(models) == 0
 			for _, id := range models {
-				ids[shared.Lower(id)] = true
+				ids[strings.ToLower(id)] = true
 			}
 		}
 	}
@@ -224,7 +225,7 @@ func (a *App) sendFailure(w http.ResponseWriter, f *fault.Failure, protocol stri
 		if d <= 0 {
 			d = busyWait(a.retryParams())
 		}
-		w.Header().Set("Retry-After", fmt.Sprint(max(1, int(math.Ceil(d.Seconds())))))
+		w.Header().Set("Retry-After", fmt.Sprint(fault.RetryAfterSeconds(d)))
 	}
 	w.Header().Set("X-Retry-Attempts", fmt.Sprint(f.Attempts))
 	body := shared.M{"error": shape}
@@ -232,144 +233,6 @@ func (a *App) sendFailure(w http.ResponseWriter, f *fault.Failure, protocol stri
 		body["type"] = "error"
 	}
 	writeJSON(w, status, body)
-}
-
-// Claude Code composes user_id as user_<id>_session_<sid>_account_<acct>, so
-// the session id must be extracted from the middle of the string, not its end.
-// The quantifier stays lazy so the capture cannot swallow a following segment.
-var sessionPattern = regexp.MustCompile(`(?:^|_)session_([a-zA-Z0-9-]{8,128}?)(?:_|$)`)
-
-func validSessionID(id string) string {
-	if len(id) > 1024 {
-		return ""
-	}
-	return strings.TrimSpace(id)
-}
-
-// An explicit session may override a Responses parent. Codex headers are
-// fallbacks, with each thread taking precedence over its enclosing session.
-func conversationSessionID(h http.Header, metadata shared.M, keyID, parentID string) string {
-	id := validSessionID(h.Get("X-Session-Id"))
-	if userID, _ := metadata["user_id"].(string); id == "" && userID != "" {
-		if m, ok := shared.Parse(userID, nil).(shared.M); ok {
-			raw, _ := m["session_id"].(string)
-			id = validSessionID(raw)
-		} else if match := sessionPattern.FindStringSubmatch(userID); match != nil {
-			id = match[1]
-		}
-	}
-	if id == "" && parentID != "" {
-		return parentID
-	}
-	if id == "" {
-		id = validSessionID(h.Get("Thread-Id"))
-	}
-	if id == "" {
-		id = validSessionID(h.Get("Session-Id"))
-	}
-	if id == "" {
-		return ""
-	}
-	// Preserve the upstream ID that existing clients get for an explicit session.
-	return shared.Hash(keyID + ":" + shared.Hash(id)[:24])[:32]
-}
-
-func inputItems(v any) []any {
-	if s, ok := v.(string); ok {
-		return []any{shared.M{"role": "user", "content": s}}
-	}
-	return shared.Arr(v)
-}
-
-// Matches ZCode runner-attribution.ts at fec975905a2abd4c07e35c40d51fa097a2258ec9.
-var querySourcePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-
-func (a *App) parseInferenceSource(r *http.Request) (inferenceSource, error) {
-	cfg := a.config(
-		"zcode_template_mode", "zcode_subagent_template",
-		"zcode_subagent_insert_enabled", "zcode_subagent_harness_enabled", "zcode_subagent_files_enabled", "zcode_subagent_comments_enabled",
-		"zcode_subagent_finishing_work_enabled", "zcode_subagent_memory_notes_enabled",
-	)
-	mode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Zcode-Template-Mode")))
-	explicitMode := mode != ""
-	source := inferenceSource{
-		SessionType: strings.ToLower(strings.TrimSpace(r.Header.Get("X-Zcode-Session-Type"))),
-		QuerySource: strings.TrimSpace(r.Header.Get("X-Zcode-Query-Source")),
-	}
-	switch source.SessionType {
-	case "", "main", "subagent":
-	default:
-		return source, fault.Invalid("X-Zcode-Session-Type 仅支持 main 或 subagent")
-	}
-	if !explicitMode {
-		mode = shared.Str(shared.Fallback(cfg["zcode_template_mode"], wire.TemplateMain))
-		if source.SessionType == "main" {
-			mode = wire.TemplateMain
-		} else if source.SessionType == "subagent" {
-			mode = wire.TemplateSubagent
-		}
-	}
-	custom := shared.Str(cfg["zcode_subagent_template"])
-	if mode == wire.TemplateSubagent && shared.Truth(cfg["zcode_subagent_insert_enabled"]) && strings.TrimSpace(custom) == "" {
-		custom = defaultSubagentInsert
-	}
-	template, err := wire.NewSystemTemplate(mode, custom)
-	if err != nil {
-		return source, err
-	}
-	template.InsertEnabled = shared.Truth(cfg["zcode_subagent_insert_enabled"])
-	template.HarnessEnabled = shared.Truth(cfg["zcode_subagent_harness_enabled"])
-	template.FilesEnabled = shared.Truth(cfg["zcode_subagent_files_enabled"])
-	template.CommentsEnabled = shared.Truth(cfg["zcode_subagent_comments_enabled"])
-	template.FinishingWorkEnabled = shared.Truth(cfg["zcode_subagent_finishing_work_enabled"])
-	template.MemoryNotesEnabled = shared.Truth(cfg["zcode_subagent_memory_notes_enabled"])
-	if explicitMode && source.SessionType != "" && source.SessionType != template.SessionType() {
-		return source, fault.Invalid("X-Zcode-Session-Type 与 X-Zcode-Template-Mode 不一致")
-	}
-	source.Template, source.SessionType = template, template.SessionType()
-	if source.QuerySource == "" {
-		source.QuerySource = template.QuerySource()
-	} else if !querySourcePattern.MatchString(source.QuerySource) {
-		// Official attribution omits invalid query sources instead of sending them.
-		source.QuerySource = ""
-	}
-	return source, nil
-}
-
-type responseOptions struct {
-	stream, includeUsage, store bool
-}
-
-func parseResponseOptions(body shared.M, protocol string) (responseOptions, error) {
-	var opts responseOptions
-	var ok bool
-	if value := body["stream"]; value != nil {
-		if opts.stream, ok = value.(bool); !ok {
-			return opts, fault.Invalid("stream 必须为布尔值")
-		}
-	}
-	switch protocol {
-	case "chat":
-		if value := body["stream_options"]; value != nil {
-			fields, ok := value.(shared.M)
-			if !ok {
-				return opts, fault.Invalid("stream_options 必须为对象")
-			}
-			if usage := fields["include_usage"]; usage != nil {
-				if opts.includeUsage, ok = usage.(bool); !ok {
-					return opts, fault.Invalid("stream_options.include_usage 必须为布尔值")
-				}
-			}
-		}
-	case "responses":
-		opts.store = true
-		if value := body["store"]; value != nil {
-			if opts.store, ok = value.(bool); !ok {
-				return opts, fault.Invalid("store 必须为布尔值")
-			}
-		}
-	}
-	return opts, nil
 }
 
 func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k shared.M, protocol, model, level string, timing *requestTiming) {
@@ -393,10 +256,8 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 	payload := maps.Clone(body)
 	var previous responseEntry
 	if protocol == "responses" && shared.Truth(body["previous_response_id"]) {
-		switch body["input"].(type) {
-		case nil, string, []any:
-		default:
-			a.sendFailure(w, fault.Invalid("input 必须为字符串或数组").(*fault.Failure), protocol)
+		if err := wire.ValidateResponseInput(body["input"]); err != nil {
+			a.sendFailure(w, err.(*fault.Failure), protocol)
 			return
 		}
 		entry, ok := a.responses.get(shared.Str(body["previous_response_id"]), shared.Str(k["id"]), false)

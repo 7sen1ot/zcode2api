@@ -6,9 +6,10 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"zcode2api/internal/server/fault"
-	routing "zcode2api/internal/server/proxy"
-	"zcode2api/internal/server/shared"
+
+	"zcode2api/internal/fault"
+	routing "zcode2api/internal/proxy"
+	"zcode2api/internal/shared"
 )
 
 type proxyProbeScope struct {
@@ -43,7 +44,7 @@ func (a *App) startProxyHealthProbes() {
 					a.probeManualExits(ctx, options, scope)
 				}
 				cancel()
-				timer := time.NewTimer(5 * time.Minute)
+				timer := time.NewTimer(time.Minute)
 				select {
 				case <-a.ctx.Done():
 					timer.Stop()
@@ -120,7 +121,7 @@ func (a *App) applyExitVerdict(ctx context.Context, scope proxyProbeScope, ident
 	a.configMu.RLock()
 	defer a.configMu.RUnlock()
 	options := shared.Merge(routing.ProxyDefaults(), shared.Obj(a.cfg["outbound_proxy"]))
-	if !shared.Truth(options["enabled"]) || options["source"] != "manual" || shared.Hash(shared.JSON(options)) != scope.key {
+	if !shared.Truth(options["enabled"]) || options["source"] != "manual" || shared.JSONHash(options) != scope.key {
 		return
 	}
 	a.proxies.mu.Lock()
@@ -146,7 +147,7 @@ func (a *App) applyExitVerdict(ctx context.Context, scope proxyProbeScope, ident
 		changed = !a.proxies.retryAt[identity].IsZero()
 		delete(a.proxies.retryAt, identity)
 	case "blocked":
-		until := now.Add(max(10*time.Minute, result.retryAfter))
+		until := now.Add(max(time.Minute, result.retryAfter))
 		if until.After(a.proxies.blocked[identity]) {
 			a.proxies.blocked[identity] = until
 			changed = true
@@ -248,7 +249,7 @@ func (a *App) outboundProxyNodes(ctx context.Context, options shared.M) (shared.
 	}
 	a.proxies.mu.Lock()
 	defer a.proxies.mu.Unlock()
-	active := a.proxies.key == shared.Hash(shared.JSON(options))
+	active := a.proxies.key == shared.JSONHash(options)
 	rows := []any{}
 	for _, endpoint := range endpoints {
 		blocked := active && time.Now().Before(a.proxies.blocked[endpoint.Identity()])

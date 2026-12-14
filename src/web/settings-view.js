@@ -221,7 +221,7 @@ async function pageSettings(main, read) {
       `)}
       ${settingsPanel('gateway', `
         <div class="settings-fields"><label class="f" for="s-level"><span>默认思考强度 ${infoTip('优先级为客户端、密钥、此处设置。低强度仍开启思考，客户端关闭思考时不覆盖。始终思考的模型可能返回 1210，此时请在客户端开启思考。', '思考强度')}</span><select id="s-level" required><option value="low">低（low）</option><option value="high">高（high）</option><option value="max">最高（max）</option></select></label></div>
-        <div class="settings-fields"><label class="f">ZCode 上游版本<input value="${esc(s.zcode_fingerprint_version)}" readonly></label></div>
+        <div class="settings-fields"><label class="f" for="s-app-version"><span>ZCode 上游版本 ${infoTip('保存后用于新请求的版本头和版本参数，不改变提示词模板。', 'ZCode 上游版本')}</span><input id="s-app-version" value="${esc(s.zcode_app_version)}" required maxlength="32" pattern="[0-9]+[.][0-9]+[.][0-9]+" placeholder="4.2.0" title="请输入三段数字，例如 4.2.0" spellcheck="false"></label></div>
         <div class="settings-subsection"><h3>高级参数</h3>
           <div class="settings-fields">
             <div class="code-field">
@@ -268,7 +268,7 @@ async function pageSettings(main, read) {
   $('#s-browser-backend').value = captcha.browser_backend;
   $('#s-proxy-source').value = proxy.source;
   const captchaFields = { mode: 's-captcha-mode', browser_backend: 's-browser-backend', browser_headless: 's-browser-headless', browser_display: 's-browser-display', playwright_path: 's-playwright-path', browser_path: 's-browser-path', timeout_ms: 's-captcha-timeout', simulate_canvas_webgl: 's-captcha-canvas', node_path: 's-captcha-node', jsdom_path: 's-captcha-jsdom', ticket_ttl_ms: 's-captcha-ttl' };
-  const ids = ['s-poll', 's-jitter', 's-conc', 's-log-retention', 's-level', 's-template-mode', 's-subagent-template', ...Object.values(subagentFields), 's-aliases', 's-retry', 's-http', ...Object.values(captchaFields), 's-proxy-enabled', 's-proxy-source', 's-proxy-urls', 's-proxy-subscription', 's-proxy-node', 's-proxy-mihomo', 's-proxy-refresh', 's-update-mirror', 's-update-mirror-custom'];
+  const ids = ['s-poll', 's-jitter', 's-conc', 's-log-retention', 's-level', 's-app-version', 's-template-mode', 's-subagent-template', ...Object.values(subagentFields), 's-aliases', 's-retry', 's-http', ...Object.values(captchaFields), 's-proxy-enabled', 's-proxy-source', 's-proxy-urls', 's-proxy-subscription', 's-proxy-node', 's-proxy-mihomo', 's-proxy-refresh', 's-update-mirror', 's-update-mirror-custom'];
   const fields = ids.map(id => $('#' + id));
   const values = () => Object.fromEntries(fields.map(input => [input.id, input.type === 'checkbox' ? input.checked : input.value]));
   const apply = data => fields.forEach(input => { if (Object.hasOwn(data, input.id)) { if (input.type === 'checkbox') input.checked = !!data[input.id]; else input.value = data[input.id]; syncSelect(input); } });
@@ -325,7 +325,7 @@ async function pageSettings(main, read) {
       try {
         const parsed = parseSettingsJSON(box.value);
         if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('请输入 JSON 对象，而非数组或其他值');
-        if (id === 's-http' && Object.hasOwn(parsed, 'client_version')) throw new Error('ZCode 版本由内置上游配置决定，请移除 client_version');
+        if (id === 's-http' && Object.hasOwn(parsed, 'client_version')) throw new Error('请在“ZCode 上游版本”中设置版本，并从此处移除 client_version');
         if (id === 's-http' && Object.hasOwn(parsed, 'captcha')) throw new Error('请在“上游安全验证”设置验证码，并从此处移除 captcha');
         box.classList.remove('invalid'); box.setAttribute('aria-invalid', 'false'); hint.textContent = ''; hint.classList.remove('error');
       } catch (error) {
@@ -571,6 +571,7 @@ async function pageSettings(main, read) {
         usage_log_retention_days: Number(submitted['s-log-retention']),
         github_update_mirror: submittedMirror,
         default_reasoning_level: submitted['s-level'],
+        zcode_app_version: submitted['s-app-version'],
         zcode_template_mode: submitted['s-template-mode'], zcode_subagent_template: submitted['s-subagent-template'],
         ...Object.fromEntries(Object.entries(subagentFields).map(([key, id]) => [key, submitted[id]])),
         http: { ...parseSettingsJSON(submitted['s-http']), captcha: captchaValues(submitted) },

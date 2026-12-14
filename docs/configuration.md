@@ -6,13 +6,13 @@
 
 同一个 Go 进程启动 Web 控制台和推理网关，默认端口分别为 `6789` 和 `6780`。控制台管理账号、分组、API 密钥、领卡、调用记录及设置。推理网关接收 OpenAI 和 Anthropic 请求，按账号可用状态和分组策略调度，并向 ZCode 发起推理。账号、密钥、调用记录和 Web 设置保存在数据目录的 SQLite 数据库 `zcode2api.db` 中，网页资源随程序一同嵌入。[启动入口](../main.go) · [监听与生命周期](../internal/server/app.go)
 
-两个端口都提供 `GET /healthz` 和 `GET /readyz`。`/healthz` 用于确认 HTTP 服务可响应。`/readyz` 统计数据库中状态为 `active` 的账号，至少一个时返回 200，否则返回 503。就绪状态不检查这些账号的余额、模型权限或上游连通性。[健康检查](../internal/server/app.go)
+两个端口都提供 `GET /healthz` 和 `GET /readyz`。`/healthz` 用于确认 HTTP 服务可响应。`/readyz` 统计数据库中状态为 `active` 的账号，至少一个时返回 200，否则返回 503。就绪状态不检查这些账号的余额、模型权限或上游连通性。[健康检查](../internal/server/http.go)
 
 ## 配置方式
 
-Web 中保存的可编辑设置写入数据库，对后续请求生效，重启后继续覆盖配置文件中的同名选项。自动领卡开关和时间在「领卡中心」修改。网关固定使用 HTTP 推理，`inference_driver` 是接口中的兼容状态字段，旧配置文件中的同名字段可移除。
+Web 中保存的可编辑设置写入数据库，对后续请求生效，重启后继续覆盖配置文件中的同名选项。自动领卡开关和时间在「领卡中心」修改。网关固定使用 HTTP 推理，`inference_driver` 是接口中的兼容状态字段，旧配置文件中的同名字段可移除。[设置的保存与加载](../internal/server/settings.go)
 
-程序启动时读取 `--root` 目录下的 `config.json`，缺省配置使用内置默认值。非空的监听地址、端口和管理密码环境变量覆盖文件中的同名值。直接编辑配置文件后需重启。仓库的 Compose 默认只挂载数据目录，使用配置文件时可另行挂载到 `/app/config.json`。镜像已设置监听地址及两个端口的环境变量，更改容器监听值时需要同步调整这些变量和端口映射。[配置示例](../config.example.json) · [加载顺序](../internal/server/config/config.go) · [镜像默认值](../Dockerfile)
+程序启动时读取 `--root` 目录下的 `config.json`，缺省配置使用内置默认值。非空的监听地址、端口和管理密码环境变量覆盖文件中的同名值。直接编辑配置文件后需重启。仓库的 Compose 默认只挂载数据目录，使用配置文件时可另行挂载到 `/app/config.json`。镜像已设置监听地址及两个端口的环境变量，更改容器监听值时需要同步调整这些变量和端口映射。[配置示例](../config.example.json) · [加载顺序](../internal/config/load.go) · [镜像默认值](../Dockerfile)
 
 ## 版本更新
 
@@ -34,7 +34,7 @@ Web 在线更新前，网关将数据库快照和已有的 `config.json` 备份�
 
 ### ZCode 接口版本
 
-当前代码将上游客户端版本固定为 **3.19.1**，用于推理请求、余额查询和领卡预览。「设置 → 网关与模型」显示该只读版本。旧的 `zcode_version_auto_update`、`zcode_version_check_interval_sec`、`app_version` 和 `http.client_version` 配置已退出使用。[版本定义](../internal/server/config/config.go)
+`zcode_app_version` 指定推理请求、余额查询和领卡预览使用的上游客户端版本，默认为 `4.2.0`。在「设置 → 网关与模型」修改后，新请求使用保存的版本。请求模板版本由程序内嵌的模板文件单独定义。旧的 `zcode_version_auto_update`、`zcode_version_check_interval_sec`、`app_version` 和 `http.client_version` 配置已退出使用。[版本默认值](../internal/config/load.go) · [请求模板](../internal/protocol/zcode_system.json)
 
 ## 配置项
 

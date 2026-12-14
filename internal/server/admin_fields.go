@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"zcode2api/internal/server/shared"
+	"zcode2api/internal/shared"
 )
 
 func parseAdminName(value any, label string) (string, error) {
