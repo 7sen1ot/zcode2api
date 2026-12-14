@@ -87,7 +87,7 @@ func (manager *outboundProxyManager) pruneStateLocked(now time.Time) {
 	}
 }
 
-// Pin scene lookup, SDK verification and inference to the same exit.
+// Keep the selected exit for the lifetime of the upstream request.
 func (a *App) pinOutboundProxy(parent context.Context, account shared.M) (context.Context, func(), error) {
 	return a.pinOutboundProxyMode(parent, account, false)
 }

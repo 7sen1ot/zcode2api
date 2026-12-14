@@ -15,7 +15,6 @@ import (
 	"time"
 
 	accountdata "zcode2api/internal/account"
-	captchasdk "zcode2api/internal/captcha"
 	"zcode2api/internal/fault"
 	wire "zcode2api/internal/protocol"
 	routing "zcode2api/internal/proxy"
@@ -111,12 +110,16 @@ func modelErrorOutcome(f *fault.Failure, rawUsage shared.M, complete bool) fault
 }
 
 func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions, attempts *[]attemptUsage) (result *wire.Result, failure *fault.Failure) {
-	initial := attemptTrace{AccountID: shared.Str(account["id"]), Stage: "admission", Delivery: fault.InferenceNotSent}
-	step := initial
+	step := attemptTrace{AccountID: shared.Str(account["id"]), Stage: "admission", Delivery: fault.InferenceNotSent}
 	defer func() { o.Timing.finishStep(step, failure) }()
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	params := shared.Obj(a.configValue("http"))
+	a.configMu.RLock()
+	params := shared.Obj(a.cfg["http"])
+	totalTimeout := shared.Ms(params["total_timeout_ms"])
+	firstTokenTimeout := shared.Ms(params["first_token_timeout_ms"])
+	idleTimeout := shared.Ms(params["idle_timeout_ms"])
+	a.configMu.RUnlock()
 	timers := []*time.Timer{}
 	timer := func(code, label string, d time.Duration) *time.Timer {
 		if d <= 0 {
@@ -126,9 +129,9 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		timers = append(timers, t)
 		return t
 	}
-	timer("inference_timeout", "上游推理超时", shared.Ms(params["total_timeout_ms"]))
-	firstTimer := timer("first_token_timeout", "上游首字超时", shared.Ms(params["first_token_timeout_ms"]))
-	refreshIdle, stopIdle := watchStreamIdle(shared.Ms(params["idle_timeout_ms"]), cancel)
+	timer("inference_timeout", "上游推理超时", totalTimeout)
+	firstTimer := timer("first_token_timeout", "上游首字超时", firstTokenTimeout)
+	refreshIdle, stopIdle := watchStreamIdle(idleTimeout, cancel)
 	defer stopIdle()
 	admission := timer("retry_budget_exhausted", "故障重试超时", o.Admission)
 	defer func() {
@@ -152,10 +155,9 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		}
 	}
 	var usage shared.M
-	var attempt *attemptUsage
 	var res *http.Response
 	upstreamAttempted := false
-	requestDetail := shared.M{}
+	var requestDetail shared.M
 	var requestSecrets []string
 	defer func() {
 		if failure == nil {
@@ -219,7 +221,6 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	upstreamBody := shared.Merge(o.Upstream.Body, shared.M{"metadata": metadata})
 	webSearchBeta := wire.NeedsWebSearchBeta(upstreamBody, o.Protocol)
 	beta := anthropicBetaHeader(o.AnthropicBeta, webSearchBeta)
-	requestID := shared.UUID()
 	ctx, release, e := a.pinOutboundProxy(ctx, account)
 	if e != nil {
 		return nil, routing.AsProxyFailure(e)
@@ -234,93 +235,62 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	}
 	defer func() { a.prepareProxyFailover(ctx, failure) }()
 	defer func() { finish(failure) }()
-	var verification captchaVerification
-	defer func() {
-		if failure != nil {
-			a.rejectCaptchaVerification(verification)
-		}
-	}()
 	client, e := a.client(ctx)
 	if e != nil {
 		return nil, &fault.Failure{Kind: "invalid", Message: e.Error()}
 	}
-	var encodedBody []byte
-	for verificationAttempt := 0; ; verificationAttempt++ {
-		step.Stage = "verification"
-		var f *fault.Failure
-		verification, f = a.captchaHeaders(ctx, account, captchasdk.CaptchaPurposeInference, verificationAttempt > 0)
-		if f != nil {
-			return nil, f
+	req, err := http.NewRequestWithContext(ctx, "POST", a.origin+"/api/v1/zcode-plan/anthropic/v1/messages", bytes.NewReader(shared.JSONBytes(upstreamBody)))
+	if err != nil {
+		return nil, &fault.Failure{Message: err.Error()}
+	}
+	step.Stage = "credential"
+	current, token, tokenFailure := a.currentAccountCredential(ctx, shared.Str(account["id"]), true)
+	if tokenFailure != nil {
+		return nil, tokenFailure
+	}
+	if !sameAccountSnapshot(current, account) {
+		return nil, &fault.Failure{Kind: "server", Code: "account_snapshot_changed", Retryable: true, LocalOnly: true, Message: "账号凭据或出站配置已更新，需重新调度"}
+	}
+	if accountdata.LoginJWTExpiredAt(accountdata.JwtExpiresAt(token), shared.NowMS()) {
+		return nil, &fault.Failure{Kind: "auth", Code: "login_expired", Status: 401, Message: "ZCode 登录已过期，请重新授权"}
+	}
+	req.Header = a.upstreamHeaders(token, o.SessionID, shared.UUID(), o.Source)
+	if beta != "" {
+		req.Header.Set("Anthropic-Beta", beta)
+	}
+	// Keep the source header and metadata tied to the account's existing
+	// device identity, as the official client does.
+	if device := shared.Str(account["device_mid"]); device != "" {
+		req.Header.Set("X-Device-Mid", device)
+	}
+	step.Stage = "key_admission"
+	if denied := a.authorizeDispatch(ctx, o, shared.Str(account["id"])); denied != nil {
+		return nil, denied
+	}
+	requestDetail = shared.M{"request_id": req.Header.Get("X-Request-Id"), "trace_id": req.Header.Get("X-Zcode-Trace-Id"), "query_id": req.Header.Get("X-Query-Id"), "session_id": o.SessionID, "session_type": o.Source.SessionType, "query_source": o.Source.QuerySource, "template_mode": o.Source.Template.Mode}
+	requestSecrets = []string{token}
+	r.TraceID = req.Header.Get("X-Zcode-Trace-Id")
+	step.Stage, step.Delivery, step.TraceID = "transport", fault.InferenceUnknown, r.TraceID
+	*attempts = append(*attempts, attemptUsage{AccountID: shared.Str(account["id"]), State: "unknown"})
+	attempt := &(*attempts)[len(*attempts)-1]
+	upstreamAttempted = true
+	o.Timing.sent = time.Now()
+	// The configured net/http Transport calls GotConn before it can write
+	// the model POST, including on reused connections and HTTP/2 streams.
+	var gotConn atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
+	res, e = client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	if e != nil {
+		if _, standard := client.Transport.(*http.Transport); standard && !gotConn.Load() {
+			step.Delivery = fault.InferenceNotSent
 		}
-		if encodedBody == nil {
-			// Verification changes headers, not the immutable model payload.
-			encodedBody = shared.JSONBytes(upstreamBody)
-		}
-		req, err := http.NewRequestWithContext(ctx, "POST", a.origin+"/api/v1/zcode-plan/anthropic/v1/messages", bytes.NewReader(encodedBody))
-		if err != nil {
-			return nil, &fault.Failure{Message: err.Error()}
-		}
-		step.Stage = "credential"
-		current, token, tokenFailure := a.currentAccountCredential(ctx, shared.Str(account["id"]), true)
-		if tokenFailure != nil {
-			return nil, tokenFailure
-		}
-		if !sameAccountSnapshot(current, account) {
-			return nil, &fault.Failure{Kind: "server", Code: "account_snapshot_changed", Retryable: true, LocalOnly: true, Message: "账号凭据或出站配置已更新，需重新调度"}
-		}
-		if accountdata.LoginJWTExpiredAt(accountdata.JwtExpiresAt(token), shared.NowMS()) {
-			return nil, &fault.Failure{Kind: "auth", Code: "login_expired", Status: 401, Message: "ZCode 登录已过期，请重新授权"}
-		}
-		if failure := validateCaptchaRequestToken(verification, account, token); failure != nil {
-			return nil, failure
-		}
-		req.Header = a.upstreamHeaders(token, o.SessionID, requestID, o.Source)
-		if beta != "" {
-			req.Header.Set("Anthropic-Beta", beta)
-		}
-		// Keep the source header and metadata tied to the account's existing
-		// device identity, as the official client does.
-		if device := shared.Str(account["device_mid"]); device != "" {
-			req.Header.Set("X-Device-Mid", device)
-		}
-		for key, values := range verification.Headers {
-			req.Header[key] = values
-		}
-		step.Stage = "key_admission"
-		if denied := a.authorizeDispatch(ctx, o, shared.Str(account["id"])); denied != nil {
-			return nil, denied
-		}
-		requestDetail = shared.M{"request_id": req.Header.Get("X-Request-Id"), "trace_id": req.Header.Get("X-Zcode-Trace-Id"), "query_id": req.Header.Get("X-Query-Id"), "session_id": o.SessionID, "session_type": o.Source.SessionType, "query_source": o.Source.QuerySource, "template_mode": o.Source.Template.Mode}
-		requestSecrets = append(requestSecrets, token, req.Header.Get("X-Aliyun-Captcha-Verify-Param"))
-		r.TraceID = req.Header.Get("X-Zcode-Trace-Id")
-		step.Stage, step.Delivery, step.TraceID = "transport", fault.InferenceUnknown, r.TraceID
-		*attempts = append(*attempts, attemptUsage{AccountID: shared.Str(account["id"]), State: "unknown"})
-		attempt = &(*attempts)[len(*attempts)-1]
-		upstreamAttempted = true
-		o.Timing.sent = time.Now()
-		// The configured net/http Transport calls GotConn before it can write
-		// the model POST, including on reused connections and HTTP/2 streams.
-		var gotConn atomic.Bool
-		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
-		res, e = client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
-		if e != nil {
-			if _, standard := client.Transport.(*http.Transport); standard && !gotConn.Load() {
-				step.Delivery = fault.InferenceNotSent
-			}
-			return nil, routing.TransportFailure(ctx, e)
-		}
-		step.Stage, step.Status = "http_response", res.StatusCode
-		refreshIdle()
-		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			// Accepted requests use the first-token timeout. Error responses and
-			// verification retries must still fit within the admission budget.
-			if admission != nil {
-				admission.Stop()
-			}
-			break
-		}
+		return nil, routing.TransportFailure(ctx, e)
+	}
+	step.Stage, step.Status = "http_response", res.StatusCode
+	refreshIdle()
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		b, readError := readModelErrorBody(res.Body, 1<<20)
-		res.Body.Close()
 		decoded := shared.ParseBytes(b, nil)
 		payload, parsed := decoded.(shared.M)
 		rawUsage := shared.Obj(payload["usage"])
@@ -347,28 +317,13 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		// a clean HTTP EOF. Keep the rate limit and withhold replay.
 		complete := res.StatusCode != http.StatusTooManyRequests || parsed
 		step.Delivery = modelErrorOutcome(failure, rawUsage, complete)
-		captchaMode := shared.Str(shared.Fallback(shared.Obj(a.configValue("http", "captcha"))["mode"], "off"))
-		if captchasdk.CaptchaExpired(failure) {
-			failure.Kind, failure.Retryable = "risk", false
-			if verification.Headers.Get("X-Aliyun-Captcha-Verify-Param") != "" {
-				a.rejectCaptchaVerification(verification)
-				if failure.Code == "F014" || failure.Code == "F020" {
-					a.invalidateCaptchaScene(a.captchaSceneKey(ctx))
-				}
-			} else {
-				a.prepareCaptchaChallenge(ctx)
-			}
-			if verificationAttempt == 0 && captchaMode != "off" && step.Delivery == fault.InferenceRejected {
-				o.Timing.finishStep(step, failure)
-				step = initial
-				res, upstreamAttempted, requestDetail = nil, false, nil
-				continue
-			}
-		}
 		return nil, failure
 	}
+	// Accepted requests use the first-token timeout from here on.
+	if admission != nil {
+		admission.Stop()
+	}
 	r.HTTPStatus = res.StatusCode
-	defer res.Body.Close()
 	if !strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
 		body, readError := readModelErrorBody(res.Body, fault.FailureBodyLimit)
 		if len(body) == 0 && readError == nil {
@@ -516,9 +471,6 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if typ == "message_start" {
 			r.Native = shared.Clone(shared.Obj(event["message"]))
 			maps.Copy(usage, shared.Obj(r.Native["usage"]))
-			if len(r.Native) > 0 {
-				a.acceptCaptchaVerification(ctx, &verification)
-			}
 		}
 		if typ == "content_block_start" {
 			block := shared.Obj(event["content_block"])

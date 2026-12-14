@@ -48,7 +48,13 @@ func defaults() shared.M {
 		"zcode_subagent_insert_enabled": false, "zcode_subagent_harness_enabled": false,
 		"zcode_subagent_files_enabled": false, "zcode_subagent_comments_enabled": false,
 		"zcode_subagent_finishing_work_enabled": false, "zcode_subagent_memory_notes_enabled": false,
-		"http":     shared.M{"first_token_timeout_ms": 60000, "idle_timeout_ms": 120000, "total_timeout_ms": 0, "captcha": shared.M{"mode": "off", "claim_runtime": "jsdom", "browser_backend": "auto", "browser_headless": true, "browser_display": "", "playwright_path": "", "browser_path": "", "node_path": "node", "jsdom_path": "", "simulate_canvas_webgl": true, "timeout_ms": 30000, "ticket_ttl_ms": 75000}},
+		"http": shared.M{
+			"first_token_timeout_ms": 60000, "idle_timeout_ms": 120000, "total_timeout_ms": 0,
+			"captcha": shared.M{
+				"browser_backend": "auto", "browser_headless": true, "browser_display": "",
+				"playwright_path": "", "browser_path": "", "node_path": "node", "timeout_ms": 30000,
+			},
+		},
 		"web_port": 6789, "gateway_port": 6780, "host": "127.0.0.1", "admin_password": "", "poll_interval_sec": DefaultBalancePollInterval, "poll_jitter_sec": 0, "poll_concurrency": AccountOperationConcurrency, "web_only_ping_min": 30, "conversation_affinity_minutes": 10, "default_reasoning_level": "low",
 		"daily_claim_enabled":      true,
 		"zcode_app_version":        DefaultZCodeAppVersion,

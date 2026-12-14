@@ -161,7 +161,7 @@ func scheduledClaimRetryable(result shared.M) bool {
 		// runtime cannot be repaired by repeating the same command.
 		stage := shared.Str(shared.Obj(result["verification"])["sdk_stage"])
 		return stage == "sdk_load" || stage == "sdk_init" || stage == "sdk_ready" || stage == "sdk_verify"
-	case "captcha_interaction_required", "captcha_jsdom_missing", "captcha_proxy_unsupported", "captcha_config_invalid", "captcha_scene_disabled", "captcha_session_invalid":
+	case "captcha_interaction_required", "captcha_proxy_unsupported", "captcha_config_invalid", "captcha_scene_disabled", "captcha_session_invalid":
 		return false
 	}
 	switch shared.Str(result["failure_kind"]) {

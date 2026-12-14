@@ -6,15 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	captchasdk "zcode2api/internal/captcha"
 	"zcode2api/internal/fault"
-	"zcode2api/internal/platform"
 	routing "zcode2api/internal/proxy"
 	"zcode2api/internal/shared"
 )
@@ -30,21 +27,17 @@ type captchaTicket struct {
 	param     string
 	region    string
 	expiresAt time.Time
-	scope     captchaTicketScope
+	session   *captchaRuntimeSession
 }
 
 type captchaManager struct {
 	mu         sync.Mutex
-	slot       chan struct{}
-	available  chan struct{}
-	waiters    int
 	generation uint64
 	scenes     map[string]captchaScene
 	used       map[string]time.Time
-	pools      map[string]*captchaTicketPool
+	sessions   map[string]*captchaRuntimeSession
 	browser    map[string]*claimCaptchaSession
 	refreshing map[string]context.CancelFunc
-	run        func(context.Context, shared.M) (shared.M, error)
 }
 
 // Scene configuration is shared by exit. Tickets have a separate, narrower scope.
@@ -52,154 +45,82 @@ func (a *App) captchaSceneKey(ctx context.Context) string {
 	return a.origin + "|" + a.zcodeVersion() + "|" + routing.SelectedProxy(ctx)
 }
 
-func (a *App) captchaSlot() chan struct{} {
-	a.captcha.mu.Lock()
-	defer a.captcha.mu.Unlock()
-	if a.captcha.slot == nil {
-		a.captcha.slot = make(chan struct{}, 1)
-		a.captcha.available = make(chan struct{})
-	}
-	return a.captcha.slot
-}
-
-func (a *App) captchaHeaders(parent context.Context, account shared.M, purpose string, force bool) (captchaVerification, *fault.Failure) {
+// The claim has already pinned its exit. Recheck the scene after waiting for the browser.
+func (a *App) claimCaptchaTicket(parent context.Context, account shared.M, purpose string) (captchaTicket, *fault.Failure) {
 	options := shared.Obj(a.configValue("http", "captcha"))
-	mode := shared.Str(shared.Fallback(options["mode"], "off"))
-	verification := captchaVerification{Headers: http.Header{}}
-	if err := captchasdk.ValidateCaptchaOptions(options); err != nil {
-		return verification, &fault.Failure{Kind: "server", Code: "captcha_config_invalid", Message: err.Error()}
-	}
-	if mode == "off" && !force {
-		return verification, nil
-	}
-	parent, release, err := a.pinOutboundProxy(parent, account)
-	if err != nil {
-		return verification, routing.AsProxyFailure(err)
-	}
-	defer release()
-	ctx, cancel := a.operationContext(parent, captchaOperationTimeout(options, purpose))
+	ctx, cancel := a.operationContext(parent, captchaOperationTimeout(options))
 	defer cancel()
-	if ctx.Err() != nil {
-		return verification, &fault.Failure{Kind: "server", Code: "captcha_timeout", Message: "上游安全验证已取消或超时"}
+	releaseSlot, acquired := a.acquireClaimCaptchaSlot(ctx)
+	if !acquired {
+		return captchaTicket{}, &fault.Failure{Kind: "server", Code: "captcha_timeout", Message: "等待上游安全验证超时"}
 	}
-	for holdingSlot := false; ; holdingSlot = true {
-		// Recheck the scene and pool after waiting: either may have changed.
-		scene, failure := a.captchaScene(ctx, account)
-		if failure != nil {
-			return verification, failure
-		}
-		if force && !shared.Truth(scene["enabled"]) {
-			return verification, &fault.Failure{Kind: "risk", Code: "captcha_scene_disabled", Message: "上游要求安全验证，但未提供可用的验证场景"}
-		}
-		if !shared.Truth(scene["enabled"]) || (!force && mode == "auto" && shared.Truth(scene["skip_model_request"])) {
-			return verification, nil
-		}
-		scope, failure := a.captchaScope(ctx, account, purpose, scene)
-		if failure != nil {
-			return verification, failure
-		}
-		pool := a.captchaPool(scope)
-		ticket, ready := a.takeCaptchaTicket(pool)
-		// Ready tickets bypass the SDK queue to preserve their short lifetime.
-		if !ready && !holdingSlot {
-			releaseSlot, acquired := a.acquireClaimCaptchaSlot(ctx, false)
-			if !acquired {
-				return verification, &fault.Failure{Kind: "server", Code: "captcha_timeout", Message: "等待上游安全验证超时"}
-			}
-			defer releaseSlot()
-			continue
-		}
-		if !ready {
-			ticket, failure = a.mintCaptchaTicket(ctx, account, options, scene, scope)
-			if failure != nil {
-				return verification, failure
-			}
-		}
-		failure = a.attachCaptchaTicket(ctx, &verification, pool, ticket)
-		return verification, failure
+	defer releaseSlot()
+	scene, failure := a.captchaScene(ctx, account)
+	if failure != nil {
+		return captchaTicket{}, failure
 	}
-}
-
-func (a *App) attachCaptchaTicket(ctx context.Context, verification *captchaVerification, pool *captchaTicketPool, ticket captchaTicket) *fault.Failure {
-	if ticket.scope != pool.scope {
-		return captchasdk.CaptchaScopeChanged()
+	if !shared.Truth(scene["enabled"]) {
+		return captchaTicket{}, &fault.Failure{Kind: "risk", Code: "captcha_scene_disabled", Message: "上游要求安全验证，但未提供可用的验证场景"}
 	}
-	if failure := a.checkCaptchaScope(ctx, ticket.scope); failure != nil {
-		return failure
+	scope, failure := a.captchaScope(ctx, account, purpose, scene)
+	if failure != nil {
+		return captchaTicket{}, failure
+	}
+	ticket, failure := a.mintCaptchaTicket(ctx, options, scene, scope)
+	if failure != nil {
+		return captchaTicket{}, failure
+	}
+	if failure := a.checkCaptchaScope(ctx, scope); failure != nil {
+		return captchaTicket{}, failure
 	}
 	a.captcha.mu.Lock()
-	current := a.captcha.scenes[ticket.scope.sceneKey]
-	valid := current.Generation == ticket.scope.generation && a.captcha.pools[ticket.scope.key()] == pool
+	valid := a.captcha.sessions[scope.key()] == ticket.session
 	a.captcha.mu.Unlock()
 	if !valid {
-		return captchasdk.CaptchaScopeChanged()
+		return captchaTicket{}, captchasdk.CaptchaScopeChanged()
 	}
 	if !time.Now().Add(captchasdk.CaptchaTicketSafetyMargin).Before(ticket.expiresAt) {
-		return &fault.Failure{Kind: "risk", Code: "captcha_expired", Message: "验证票据已过期，请重新验证"}
+		return captchaTicket{}, &fault.Failure{Kind: "risk", Code: "captcha_expired", Message: "验证票据已过期，请重新验证"}
 	}
 	if failure := a.reserveCaptchaTicket(ticket.param); failure != nil {
-		return failure
+		return captchaTicket{}, failure
 	}
-	verification.Headers.Set("X-Aliyun-Captcha-Verify-Param", ticket.param)
-	verification.Headers.Set("X-Aliyun-Captcha-Verify-Region", ticket.region)
-	verification.pool, verification.proxyURL = pool, routing.SelectedProxy(ctx)
-	return nil
+	return ticket, nil
 }
 
-func (a *App) captchaRuntimeParameters(ctx context.Context, options, scene shared.M, scope captchaTicketScope) (shared.M, *captchaTicketPool) {
-	modulePath := a.captchaModulePath(shared.Str(options["jsdom_path"]))
-	parameters := shared.M{"origin": a.origin, "scene_id": scene["sceneId"], "region": scene["region"], "prefix": scene["prefix"], "simulate_canvas_webgl": shared.First(options["simulate_canvas_webgl"], true), "module_path": modulePath, "timeout_ms": options["timeout_ms"], "proxy_url": routing.SelectedProxy(ctx)}
-	if captchasdk.CaptchaUsesBrowser(scope.purpose, options) {
-		parameters["session_key"] = scope.key()
-	}
-	if scope.purpose == captchasdk.CaptchaPurposeBatchClaim {
-		parameters["headless_only"] = true
-	}
-	pool := a.captchaPool(scope)
+func (a *App) captchaRuntimeParameters(ctx context.Context, options, scene shared.M, scope captchaTicketScope) (shared.M, *captchaRuntimeSession) {
+	session := a.captchaSession(scope)
 	a.captcha.mu.Lock()
-	parameters["state"] = shared.Clone(pool.runtimeState)
+	state := shared.Clone(session.runtimeState)
 	a.captcha.mu.Unlock()
-	parameters["cookies"] = a.jar(scope.accountID).header()
-	return parameters, pool
+	return shared.M{
+		"origin": a.origin, "scene_id": scene["sceneId"], "region": scene["region"], "prefix": scene["prefix"],
+		"timeout_ms": options["timeout_ms"], "proxy_url": routing.SelectedProxy(ctx),
+		"session_key": scope.key(), "state": state, "cookies": a.jar(scope.accountID).header(),
+	}, session
 }
 
-// The caller holds the captcha slot and pins the exit for this SDK execution.
-func (a *App) mintCaptchaTicket(ctx context.Context, account shared.M, options, scene shared.M, scope captchaTicketScope) (ticket captchaTicket, failure *fault.Failure) {
+func (a *App) mintCaptchaTicket(ctx context.Context, options, scene shared.M, scope captchaTicketScope) (ticket captchaTicket, failure *fault.Failure) {
 	diagnostic, _ := ctx.Value(claimCaptchaDiagnosticKey{}).(shared.M)
 	if diagnostic != nil {
 		diagnostic["sdk_stage"] = "admission"
 	}
-	ctx, finish, gateFailure := a.beginUpstreamRequest(ctx, a.captchaRequestScope(ctx, account, scene))
+	ctx, finish, gateFailure := a.beginUpstreamRequest(ctx, scope.guard)
 	if gateFailure != nil {
 		return captchaTicket{}, gateFailure
 	}
 	defer func() {
-		// Publish route restrictions before finish can cancel a prefetch job.
 		a.prepareProxyFailover(ctx, failure)
 		finish(failure)
 	}()
-	parameters, pool := a.captchaRuntimeParameters(ctx, options, scene, scope)
-	run := a.captcha.run
-	if run == nil {
-		run = func(ctx context.Context, parameters shared.M) (shared.M, error) {
-			return a.runCaptcha(ctx, options, parameters)
-		}
-		if captchasdk.CaptchaUsesBrowser(scope.purpose, options) {
-			run = func(ctx context.Context, parameters shared.M) (shared.M, error) {
-				return a.runBrowserCaptcha(ctx, options, parameters)
-			}
-		}
-	}
+	parameters, session := a.captchaRuntimeParameters(ctx, options, scene, scope)
 	started := time.Now()
 	if diagnostic != nil {
 		diagnostic["sdk_stage"] = "runtime"
 		diagnostic["sdk_executed"], diagnostic["sdk_initialized"] = nil, nil
-		diagnostic["runtime"] = "jsdom"
-		if captchasdk.CaptchaUsesBrowser(scope.purpose, options) {
-			diagnostic["runtime"] = "browser"
-		}
+		diagnostic["runtime"] = "browser"
 	}
-	result, err := run(ctx, parameters)
+	result, err := a.runBrowserCaptcha(ctx, options, parameters)
 	defer func() {
 		if failure == nil {
 			return
@@ -214,11 +135,11 @@ func (a *App) mintCaptchaTicket(ctx context.Context, account shared.M, options, 
 			failure.Detail["sdk_http_status"] = status
 		}
 	}()
-	// Only bounded SDK session data is reusable; the scoped pool discards it on invalidation.
+	// Discard late browser state if this session was invalidated during verification.
 	if state := shared.Obj(result["state"]); ctx.Err() == nil && len(state) > 0 && shared.JSONSize(state) <= 16<<10 && a.captchaScopeCurrent(ctx, scope) {
 		a.captcha.mu.Lock()
-		if a.captcha.pools[scope.key()] == pool {
-			pool.runtimeState = shared.Clone(state)
+		if a.captcha.sessions[scope.key()] == session {
+			session.runtimeState = shared.Clone(state)
 		}
 		a.captcha.mu.Unlock()
 	}
@@ -246,8 +167,6 @@ func (a *App) mintCaptchaTicket(ctx context.Context, account shared.M, options, 
 		switch shared.Str(result["code"]) {
 		case "captcha_playwright_missing", "captcha_browser_missing", "captcha_browser_launch_failed", "captcha_display_unavailable", "captcha_native_unsupported":
 			return captchaTicket{}, &fault.Failure{Kind: "server", Code: shared.Str(result["code"]), Message: fault.ConciseFailureMessage(&fault.Failure{Code: shared.Str(result["code"])})}
-		case "captcha_jsdom_missing":
-			return captchaTicket{}, &fault.Failure{Kind: "server", Code: "captcha_jsdom_missing", Message: "未找到 jsdom，请在程序根目录运行 npm --prefix captcha_node ci --omit=dev --ignore-scripts，或配置 http.captcha.jsdom_path"}
 		case "captcha_timeout":
 			return captchaTicket{}, &fault.Failure{Kind: "server", Code: "captcha_timeout", Message: "上游安全验证超时或需要人工交互"}
 		case "captcha_proxy_unsupported":
@@ -284,11 +203,7 @@ func (a *App) mintCaptchaTicket(ctx context.Context, account shared.M, options, 
 	if timestamp := shared.Integer(result["issued_at_ms"]); timestamp >= started.UnixMilli() && timestamp <= time.Now().UnixMilli() {
 		issued = started.Add(time.Duration(timestamp-started.UnixMilli()) * time.Millisecond)
 	}
-	ticket = captchaTicket{param: param, region: shared.Str(scene["region"]), expiresAt: issued.Add(captchasdk.MaxTicketTTL), scope: scope}
-	if !time.Now().Add(captchasdk.CaptchaTicketSafetyMargin).Before(ticket.expiresAt) {
-		return captchaTicket{}, &fault.Failure{Kind: "risk", Code: "captcha_expired", Message: "验证票据已过期，请重新验证"}
-	}
-	return ticket, nil
+	return captchaTicket{param: param, region: shared.Str(scene["region"]), expiresAt: issued.Add(captchasdk.MaxTicketTTL), session: session}, nil
 }
 
 const (
@@ -320,7 +235,7 @@ func (a *App) captchaScene(ctx context.Context, account shared.M) (shared.M, *fa
 			}
 			return entry.Value, nil
 		}
-		// Bound both scene and ticket caches without flushing unrelated exits.
+		// Bound the scene cache without flushing unrelated exits.
 		if !cached && len(a.captcha.scenes) >= 32 {
 			oldestKey := ""
 			var oldest time.Time
@@ -341,7 +256,7 @@ func (a *App) captchaScene(ctx context.Context, account shared.M) (shared.M, *fa
 		a.captcha.generation++
 		entry = captchaScene{Generation: a.captcha.generation, Loading: make(chan struct{})}
 		a.captcha.scenes[key] = entry
-		a.dropCaptchaScenePoolsLocked(key)
+		a.dropCaptchaSceneSessionsLocked(key)
 		a.captcha.mu.Unlock()
 		scene, failure := a.fetchCaptchaScene(ctx, account)
 		a.captcha.mu.Lock()
@@ -394,7 +309,7 @@ func (a *App) refreshCaptchaScene(key, proxyURL string) {
 			if shared.JSON(scene) != shared.JSON(current.Value) {
 				a.captcha.generation++
 				current.Generation = a.captcha.generation
-				a.dropCaptchaScenePoolsLocked(key)
+				a.dropCaptchaSceneSessionsLocked(key)
 			}
 			current.Value, current.Expires = scene, time.Now().Add(captchaSceneTTL)
 			a.captcha.scenes[key] = current
@@ -429,14 +344,11 @@ func (a *App) fetchCaptchaScene(ctx context.Context, account shared.M) (shared.M
 		}
 		return nil, &fault.Failure{Kind: "server", Code: "captcha_config_unavailable", Message: fmt.Sprintf("读取上游安全验证配置失败（HTTP %d）", response.Status), Retryable: response.Status >= 500}
 	}
-	scene := shared.Obj(shared.Obj(shared.Obj(response.JSON["data"])["configs"])["captcha"])
+	configs := shared.Obj(shared.Obj(response.JSON["data"])["configs"])
+	scene := shared.M{}
+	shared.CopyFields(scene, shared.Obj(configs["captcha"]), "enabled", "region", "sceneId", "prefix")
 	if _, ok := scene["enabled"].(bool); !ok {
 		return nil, &fault.Failure{Kind: "server", Code: "captcha_config_invalid", Message: "上游没有返回有效的安全验证配置"}
-	}
-	if value, present := scene["skip_model_request"]; present {
-		if _, ok := value.(bool); !ok {
-			return nil, &fault.Failure{Kind: "server", Code: "captcha_config_invalid", Message: "上游安全验证跳过策略无效"}
-		}
 	}
 	if shared.Truth(scene["enabled"]) {
 		region := shared.Str(scene["region"])
@@ -447,41 +359,7 @@ func (a *App) fetchCaptchaScene(ctx context.Context, account shared.M) (shared.M
 	return scene, nil
 }
 
-func (a *App) runCaptcha(ctx context.Context, options, parameters shared.M) (shared.M, error) {
-	helper, err := a.writeCaptchaRuntime("captcha.cjs", captchasdk.CaptchaRuntime)
-	if err != nil {
-		return nil, err
-	}
-	node, err := a.resolveCaptchaNode(shared.Str(options["node_path"]))
-	if err != nil {
-		return nil, err
-	}
-	command, output := platform.NewJSONCommand(ctx, node, parameters, helper)
-	command.WaitDelay = 2 * time.Second
-	command.Cancel = func() error {
-		if runtime.GOOS != "windows" {
-			if err := command.Process.Signal(os.Interrupt); err == nil {
-				return nil
-			}
-		}
-		return command.Process.Kill()
-	}
-	err = command.Run()
-	result := shared.Obj(shared.ParseBytes(output.Value, nil))
-	if err != nil && shared.Truth(result["ok"]) {
-		return nil, err
-	}
-	if len(result) == 0 {
-		if err == nil {
-			err = fmt.Errorf("captcha runtime returned no result")
-		}
-		return nil, err
-	}
-	return result, nil
-}
-
-// An initial challenge is not evidence that a still-unused ticket is invalid.
-// Only refresh a disabled scene here; rejected submitted tickets use invalidation.
+// A claim without a ticket can invalidate a cached disabled scene.
 func (a *App) prepareCaptchaChallenge(ctx context.Context) {
 	key := a.captchaSceneKey(ctx)
 	a.captcha.mu.Lock()
@@ -499,7 +377,7 @@ func (a *App) invalidateCaptchaScene(key string) {
 
 func (a *App) invalidateCaptchaSceneLocked(key string) {
 	delete(a.captcha.scenes, key)
-	a.dropCaptchaScenePoolsLocked(key)
+	a.dropCaptchaSceneSessionsLocked(key)
 	if cancel := a.captcha.refreshing[key]; cancel != nil {
 		cancel()
 	}
@@ -512,8 +390,6 @@ func (a *App) resetCaptchaCache() {
 	for _, cancel := range a.captcha.refreshing {
 		cancel()
 	}
-	for key := range a.captcha.pools {
-		a.dropCaptchaPoolLocked(key)
-	}
+	clear(a.captcha.sessions)
 	clear(a.captcha.scenes)
 }

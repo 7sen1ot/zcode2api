@@ -129,8 +129,12 @@ async function pageSettings(main, read) {
   })]);
   const [mihomoOS, mihomoArch] = (mihomo.platform || '').split('/');
   const mihomoTarget = mihomo.platform ? `${({ windows: 'Windows', linux: 'Linux', darwin: 'macOS' })[mihomoOS] || mihomoOS} / ${({ amd64: 'x64', arm64: 'ARM64' })[mihomoArch] || mihomoArch}` : '';
-  const httpParams = { ...s.http };
-  const captcha = { mode: 'off', browser_backend: 'auto', browser_headless: true, browser_display: '', playwright_path: '', browser_path: '', node_path: 'node', jsdom_path: '', simulate_canvas_webgl: true, timeout_ms: 30000, ticket_ttl_ms: 75000, ...s.http.captcha };
+  const { captcha: browserSettings, ...httpParams } = s.http;
+  const captcha = {
+    browser_backend: 'auto', browser_headless: true, browser_display: '',
+    playwright_path: '', browser_path: '', node_path: 'node', timeout_ms: 30000,
+    ...browserSettings,
+  };
   const proxy = { enabled: false, source: 'manual', urls: [], subscription_url: '', preferred_node: '', mihomo_path: 'mihomo', refresh_interval_sec: 3600, ...s.outbound_proxy };
   const subagentFields = {
     zcode_subagent_insert_enabled: 's-subagent-insert',
@@ -140,7 +144,6 @@ async function pageSettings(main, read) {
     zcode_subagent_finishing_work_enabled: 's-subagent-finishing-work',
     zcode_subagent_memory_notes_enabled: 's-subagent-memory-notes',
   };
-  delete httpParams.captcha;
   main.innerHTML = `<header class="pagehead settings-header">
       <h1 class="tt" id="settings-title">设置</h1>
       <a class="settings-back" href="${UI.routeHash('settings')}">${icon('chevron-left', 16)}所有设置</a>
@@ -183,11 +186,6 @@ async function pageSettings(main, read) {
         <label class="f" for="s-conc"><span>并发账号数</span><input id="s-conc" type="number" min="1" max="${RUNTIME?.account_operation_concurrency ?? 3}" step="1" required value="${s.poll_concurrency}"></label>
       </div>`)}
       ${settingsPanel('captcha', `
-        <div class="settings-subsection"><h3>模型推理</h3><div class="settings-fields">
-          <label class="f">验证策略<select id="s-captcha-mode"><option value="off">关闭</option><option value="auto">按上游要求验证</option><option value="always">场景启用时每次验证</option></select></label>
-          <label class="f" for="s-captcha-jsdom"><span>jsdom 依赖目录</span><input id="s-captcha-jsdom" value="${esc(captcha.jsdom_path)}" placeholder="留空使用 captcha_node"><small id="s-jsdom-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
-          <label class="settings-check" for="s-captcha-canvas"><input id="s-captcha-canvas" type="checkbox" role="switch" ${captcha.simulate_canvas_webgl ? 'checked' : ''}><span>jsdom 渲染接口模拟 ${infoTip('补充 Canvas、WebGL 等接口。', '渲染接口模拟')}</span></label>
-        </div></div>
         <div class="settings-subsection"><h3>领卡验证</h3><div class="settings-fields">
           <label class="f" for="s-browser-backend"><span>定时领卡浏览器通道 ${infoTip('Linux 无头模式优先使用已有的 Playwright 驱动，减少桌面浏览器资源占用；其他情况优先原生浏览器。SDK 风控拒绝不会触发切换。', '浏览器通道')}</span><select id="s-browser-backend"><option value="auto">自动选择</option><option value="native">原生浏览器</option><option value="playwright">Playwright</option></select><small id="s-claim-browser-status" class="runtime-status" role="status" aria-live="polite">正在检测浏览器依赖…</small></label>
           <div class="mihomo-field" id="claim-browser-fields"><div class="mihomo-field-heading"><label for="s-browser-path">服务端浏览器路径</label><span>${infoTip('原生通道需要完整的 Chromium / Chrome / Edge，Linux 还需 DISPLAY 或 Xvfb；Playwright 通道额外需要驱动。定时领取前 3 分钟预热，完成后退出。', '领卡浏览器')} <button type="button" class="btn proxy-small-button" id="s-browser-install" disabled>检测中…</button></span></div><input id="s-browser-path" value="${esc(captcha.browser_path)}" placeholder="自动检测 Chromium / Chrome / Edge"><small id="s-browser-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></div>
@@ -196,9 +194,8 @@ async function pageSettings(main, read) {
           <label class="settings-check" for="s-browser-headless"><input id="s-browser-headless" type="checkbox" role="switch" ${captcha.browser_headless ? 'checked' : ''}><span>Playwright 无头模式 ${infoTip('关闭后使用有头浏览器，Linux 需要 DISPLAY 或 Xvfb。原生通道不使用此选项；手动批量领取保持无头模式。', 'Playwright 运行模式')}</span></label>
         </div></div>
         <div class="settings-subsection"><h3>运行环境</h3><div class="settings-fields">
-          <label class="f" for="s-captcha-node"><span>Node.js 可执行文件 ${infoTip('模型推理验证和定时领卡需要 Node.js 18 或以上版本。', 'Node.js 依赖')}</span><input id="s-captcha-node" value="${esc(captcha.node_path)}" placeholder="node"><small id="s-node-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
-          <label class="f">验证超时（毫秒）<input id="s-captcha-timeout" type="number" min="5000" max="120000" step="1" required value="${captcha.timeout_ms}"></label>
-          <label class="f" for="s-captcha-ttl"><span>jsdom 票据预取有效期（毫秒） ${infoTip('连续验证成功后按需预取。设为 0 关闭预取。', '票据预取')}</span><input id="s-captcha-ttl" type="number" min="0" max="90000" step="1" required value="${captcha.ticket_ttl_ms}"></label>
+          <label class="f" for="s-captcha-node"><span>Node.js 可执行文件 ${infoTip('服务端领卡和账号注册需要 Node.js 18 或更高版本。', 'Node.js 依赖')}</span><input id="s-captcha-node" value="${esc(captcha.node_path)}" placeholder="node"><small id="s-node-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
+          <label class="f">领卡验证超时（毫秒）<input id="s-captcha-timeout" type="number" min="5000" max="120000" step="1" required value="${captcha.timeout_ms}"></label>
         </div></div>
       `)}
       ${settingsPanel('proxy', `
@@ -247,12 +244,6 @@ async function pageSettings(main, read) {
   const updateMirrorMode = $('#s-update-mirror', form), updateMirrorCustom = $('#s-update-mirror-custom', form);
   const updateMirrorValue = () => selectedUpdateMirror(updateMirrorMode.value, updateMirrorCustom.value);
   void mountSettingsUpdate(main, () => updateMirrorValue() !== selectedUpdateMirror(String(s.github_update_mirror ?? ''), ''));
-  const captchaTTLField = $('#s-captcha-ttl');
-  const validateCaptchaTTL = () => {
-    const value = Number(captchaTTLField.value);
-    captchaTTLField.setCustomValidity(value === 0 || (Number.isInteger(value) && value >= 30000 && value <= 90000) ? '' : '请输入 0（关闭预取）或 30000 到 90000 的整数');
-  };
-  captchaTTLField.addEventListener('input', validateCaptchaTTL);
   $('#s-level').value = s.default_reasoning_level || 'low';
   $('#s-template-mode').value = s.zcode_template_mode || 'main';
   for (const [key, id] of Object.entries(subagentFields)) $('#' + id).checked = !!s[key];
@@ -264,10 +255,12 @@ async function pageSettings(main, read) {
     editor.disabled = !insert;
     editor.setCustomValidity(insert && new TextEncoder().encode(editor.value).length > 262144 ? '自定义插入内容不能超过 256 KiB' : '');
   };
-  $('#s-captcha-mode').value = captcha.mode;
   $('#s-browser-backend').value = captcha.browser_backend;
   $('#s-proxy-source').value = proxy.source;
-  const captchaFields = { mode: 's-captcha-mode', browser_backend: 's-browser-backend', browser_headless: 's-browser-headless', browser_display: 's-browser-display', playwright_path: 's-playwright-path', browser_path: 's-browser-path', timeout_ms: 's-captcha-timeout', simulate_canvas_webgl: 's-captcha-canvas', node_path: 's-captcha-node', jsdom_path: 's-captcha-jsdom', ticket_ttl_ms: 's-captcha-ttl' };
+  const captchaFields = {
+    browser_backend: 's-browser-backend', browser_headless: 's-browser-headless', browser_display: 's-browser-display',
+    playwright_path: 's-playwright-path', browser_path: 's-browser-path', node_path: 's-captcha-node', timeout_ms: 's-captcha-timeout',
+  };
   const ids = ['s-poll', 's-jitter', 's-conc', 's-log-retention', 's-level', 's-app-version', 's-template-mode', 's-subagent-template', ...Object.values(subagentFields), 's-aliases', 's-retry', 's-http', ...Object.values(captchaFields), 's-proxy-enabled', 's-proxy-source', 's-proxy-urls', 's-proxy-subscription', 's-proxy-node', 's-proxy-mihomo', 's-proxy-refresh', 's-update-mirror', 's-update-mirror-custom'];
   const fields = ids.map(id => $('#' + id));
   const values = () => Object.fromEntries(fields.map(input => [input.id, input.type === 'checkbox' ? input.checked : input.value]));
@@ -326,7 +319,7 @@ async function pageSettings(main, read) {
         const parsed = parseSettingsJSON(box.value);
         if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('请输入 JSON 对象，而非数组或其他值');
         if (id === 's-http' && Object.hasOwn(parsed, 'client_version')) throw new Error('请在“ZCode 上游版本”中设置版本，并从此处移除 client_version');
-        if (id === 's-http' && Object.hasOwn(parsed, 'captcha')) throw new Error('请在“上游安全验证”设置验证码，并从此处移除 captcha');
+        if (id === 's-http' && Object.hasOwn(parsed, 'captcha')) throw new Error('请在“上游安全验证”中配置浏览器和领卡验证，并从此处移除 captcha');
         box.classList.remove('invalid'); box.setAttribute('aria-invalid', 'false'); hint.textContent = ''; hint.classList.remove('error');
       } catch (error) {
         valid = false; box.classList.add('invalid'); box.setAttribute('aria-invalid', 'true'); hint.textContent = '配置格式错误：' + error.message; hint.classList.add('error');
@@ -335,7 +328,7 @@ async function pageSettings(main, read) {
     return valid;
   };
   const outboundValues = (data = values()) => ({ enabled: data['s-proxy-enabled'], source: data['s-proxy-source'], urls: [...new Set(data['s-proxy-urls'].split(/\r?\n/).map(x => x.trim()).filter(Boolean))], subscription_url: data['s-proxy-subscription'].trim(), subscription_filter: '', preferred_node: data['s-proxy-node'], mihomo_path: data['s-proxy-mihomo'].trim() || 'mihomo', refresh_interval_sec: Number(data['s-proxy-refresh']) || 3600 });
-  const runtimeFields = { node: $('#s-node-status'), jsdom: $('#s-jsdom-status'), playwright: $('#s-playwright-status'), browser: $('#s-browser-status'), display: $('#s-display-status') };
+  const runtimeFields = { node: $('#s-node-status'), playwright: $('#s-playwright-status'), browser: $('#s-browser-status'), display: $('#s-display-status') };
   const browserInstall = $('#s-browser-install');
   const claimBrowserStatus = $('#s-claim-browser-status');
   const captchaRuntimeKeys = Object.keys(captchaFields).filter(key => key.endsWith('_path') || key.startsWith('browser_'));
@@ -534,12 +527,12 @@ async function pageSettings(main, read) {
     } catch (error) { result.textContent = '检测失败：' + error.message; }
     finally { button.disabled = false; btnLoading(button, false); }
   });
-  validateJSON(); validateCaptchaTTL(); syncTemplateFields(); syncNetworkFields(); updateDirty();
+  validateJSON(); syncTemplateFields(); syncNetworkFields(); updateDirty();
   bindSettingsSections(main, section => {
     if (section === 'captcha') void checkCaptchaRuntime();
     if (section === 'proxy' && outboundValues().source === 'subscription') void checkMihomo();
   });
-  void checkCaptchaRuntime();
+  if (settingsSection === 'captcha') void checkCaptchaRuntime();
   if (mihomoPath() !== (proxy.mihomo_path.trim() || 'mihomo')) void checkMihomo();
   const initialProxy = outboundValues();
   if (initialProxy.source === 'subscription' ? initialProxy.subscription_url : initialProxy.urls.length) void loadProxyNodes();

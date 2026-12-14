@@ -31,15 +31,13 @@
     "idle_timeout_ms": 120000,
     "total_timeout_ms": 0,
     "captcha": {
-      "mode": "off",
-      "claim_runtime": "jsdom",
+      "browser_backend": "auto",
+      "browser_headless": true,
+      "browser_display": "",
       "playwright_path": "",
       "browser_path": "",
       "node_path": "node",
-      "jsdom_path": "",
-      "simulate_canvas_webgl": true,
-      "timeout_ms": 30000,
-      "ticket_ttl_ms": 75000
+      "timeout_ms": 30000
     }
   },
   "retry": {

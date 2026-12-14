@@ -320,7 +320,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 			return adminError(400, "须明确选择是否安装 Chromium")
 		}
 		options := shared.Obj(a.configValue("http", "captcha"))
-		for _, key := range []string{"node_path", "jsdom_path", "playwright_path", "browser_path", "browser_backend", "browser_headless", "browser_display"} {
+		for _, key := range []string{"node_path", "playwright_path", "browser_path", "browser_backend", "browser_headless", "browser_display"} {
 			value, present := b[key]
 			if !install {
 				present = r.URL.Query().Has(key)

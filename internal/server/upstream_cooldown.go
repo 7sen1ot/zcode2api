@@ -186,7 +186,7 @@ type upstreamAdmission struct {
 	inference   bool
 }
 
-// Nested SDK/config calls inherit admission from the enclosing inference call.
+// Nested SDK/config calls inherit admission from the enclosing claim.
 // A newer refusal invalidates that admission; an older success cannot clear it.
 func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestScope) (context.Context, func(*fault.Failure), *fault.Failure) {
 	if ctx.Err() != nil {
@@ -247,11 +247,11 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 			fault.Classify(failure)
 		}
 		a.mu.Lock()
-		pauseKey := ""
+		invalidateKey := ""
 		defer func() {
 			a.mu.Unlock()
-			if pauseKey != "" {
-				a.pauseCaptchaPrefetch(pauseKey)
+			if invalidateKey != "" {
+				a.invalidateCaptchaSessions(invalidateKey)
 			}
 		}()
 		if done {
@@ -260,7 +260,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 		done = true
 		cooldownChanged := len(probes) > 0
 		if failure != nil && failure.Kind == "auth" {
-			pauseKey = scope.account
+			invalidateKey = scope.account
 		}
 		if failure != nil && !failure.CooldownRecorded && !failure.LocalOnly {
 			key := ""
@@ -295,7 +295,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 				cooldownChanged = true
 				failure.SharedRestriction = key != scope.account && key != scope.model
 				if key != scope.model {
-					pauseKey = key
+					invalidateKey = key
 				}
 				a.recordUpstreamCooldownLocked(key, admitted.generations[key], failure, delay, admitted.inference && failure.Kind == "account_risk")
 			}

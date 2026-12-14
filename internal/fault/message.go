@@ -33,7 +33,6 @@ var failureCodeMessages = map[string]string{
 	"captcha_config_invalid":                     "SDK 配置无效",
 	"captcha_config_changed":                     "SDK 配置已更新，请重试",
 	"captcha_session_invalid":                    "领取验证会话失效或不匹配，请重新验证",
-	"captcha_jsdom_missing":                      "SDK 缺少 jsdom",
 	"captcha_playwright_missing":                 "未找到 Playwright 驱动，请在设置中安装或配置已有运行时",
 	"captcha_browser_missing":                    "未找到浏览器，请在设置中选择已有浏览器或安装 Chromium",
 	"captcha_browser_launch_failed":              "浏览器启动失败，请检查浏览器路径、版本及系统运行依赖",

@@ -29,12 +29,8 @@ const claimBrowserLaunchTimeout = time.Minute
 // Reserve browser startup time separately from SDK verification.
 const claimBrowserStartupBudget = 2*claimBrowserLaunchTimeout + 10*time.Second
 
-func captchaOperationTimeout(options shared.M, purpose string) time.Duration {
-	timeout := shared.Ms(shared.Fallback(options["timeout_ms"], 30000)) + 3*time.Second
-	if captchasdk.CaptchaUsesBrowser(purpose, options) {
-		timeout += claimBrowserStartupBudget
-	}
-	return timeout
+func captchaOperationTimeout(options shared.M) time.Duration {
+	return shared.Ms(shared.Fallback(options["timeout_ms"], 30000)) + 3*time.Second + claimBrowserStartupBudget
 }
 
 type claimBrowserProcess struct {
@@ -76,15 +72,8 @@ func (a *App) claimBrowserForContext(ctx context.Context) *claimBrowserManager {
 	return &a.claimBrowser
 }
 
-// Claim browsers use their own slots; inference and prefetch share foreground priority.
-func (a *App) acquireClaimCaptchaSlot(ctx context.Context, background bool) (func(), bool) {
+func (a *App) acquireClaimCaptchaSlot(ctx context.Context) (func(), bool) {
 	manager := a.claimBrowserForContext(ctx)
-	if manager == &a.claimBrowser {
-		if !a.acquireCaptchaSlot(ctx, background) {
-			return nil, false
-		}
-		return a.releaseCaptchaSlot, true
-	}
 	manager.mu.Lock()
 	if manager.slot == nil {
 		manager.slot = make(chan struct{}, 1)
@@ -100,7 +89,7 @@ func (a *App) acquireClaimCaptchaSlot(ctx context.Context, background bool) (fun
 }
 
 func (a *App) browserParameters(options shared.M) shared.M {
-	return shared.M{"root": a.root, "module_path": a.captchaModulePath(shared.Str(options["jsdom_path"])), "playwright_path": shared.Str(options["playwright_path"]), "driver_path": filepath.Join(a.data, "tools", "playwright"), "browser_cache": filepath.Join(a.data, "tools", "chromium"), "browser_path": shared.Str(options["browser_path"]), "browser_backend": shared.Str(options["browser_backend"]), "browser_headless": options["browser_headless"], "browser_display": shared.Str(options["browser_display"]), "browser_launch_timeout_ms": claimBrowserLaunchTimeout.Milliseconds(), "solve_slider": true}
+	return shared.M{"root": a.root, "playwright_path": shared.Str(options["playwright_path"]), "driver_path": filepath.Join(a.data, "tools", "playwright"), "browser_cache": filepath.Join(a.data, "tools", "chromium"), "browser_path": shared.Str(options["browser_path"]), "browser_backend": shared.Str(options["browser_backend"]), "browser_headless": options["browser_headless"], "browser_display": shared.Str(options["browser_display"]), "browser_launch_timeout_ms": claimBrowserLaunchTimeout.Milliseconds(), "solve_slider": true}
 }
 
 func (a *App) writeCaptchaRuntime(name string, source []byte) (string, error) {
@@ -199,9 +188,6 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 	}
 	helper, err := a.browserHelper()
 	if err != nil {
-		return nil, err
-	}
-	if _, err = a.writeCaptchaRuntime("captcha.cjs", captchasdk.CaptchaRuntime); err != nil {
 		return nil, err
 	}
 	if _, err = a.writeCaptchaRuntime("captcha_native.cjs", captchasdk.CaptchaNativeRuntime); err != nil {
@@ -385,7 +371,7 @@ func (a *App) prepareScheduledClaimBrowser(parent context.Context, due time.Time
 }
 
 func (a *App) prepareClaimBrowser(parent context.Context, options, account shared.M) error {
-	ctx, cancel := context.WithTimeout(parent, captchaOperationTimeout(options, captchasdk.CaptchaPurposeScheduledClaim))
+	ctx, cancel := context.WithTimeout(parent, captchaOperationTimeout(options))
 	defer cancel()
 	ctx, release, err := a.pinClaimOutboundProxy(ctx, account)
 	if err != nil {
@@ -403,15 +389,15 @@ func (a *App) prepareClaimBrowser(parent context.Context, options, account share
 	if failure != nil {
 		return failure
 	}
-	if a.captchaPrefetchBlocked(scope) {
+	if a.captchaScopeCooling(scope) {
 		return nil
 	}
-	releaseSlot, acquired := a.acquireClaimCaptchaSlot(ctx, true)
+	releaseSlot, acquired := a.acquireClaimCaptchaSlot(ctx)
 	if !acquired {
 		return ctx.Err()
 	}
 	defer releaseSlot()
-	if !a.captchaScopeCurrent(ctx, scope) || a.captchaPrefetchBlocked(scope) {
+	if !a.captchaScopeCurrent(ctx, scope) || a.captchaScopeCooling(scope) {
 		return nil
 	}
 	parameters, _ := a.captchaRuntimeParameters(ctx, options, scene, scope)
@@ -453,7 +439,7 @@ func (a *App) pinScheduledClaimProxy(ctx context.Context, account shared.M) (con
 		if prepared.scope.pooled {
 			pinned = context.WithValue(pinned, routing.ProxySelectionKey{}, prepared.scope.route)
 		}
-		if prepared.scope.accountID == shared.Str(account["id"]) && time.Now().Before(prepared.expires) && a.captchaScopeCurrent(pinned, prepared.scope) && !a.captchaPrefetchBlocked(prepared.scope) {
+		if prepared.scope.accountID == shared.Str(account["id"]) && time.Now().Before(prepared.expires) && a.captchaScopeCurrent(pinned, prepared.scope) && !a.captchaScopeCooling(prepared.scope) {
 			return pinned, prepared.release, nil
 		}
 		prepared.release()

@@ -147,10 +147,10 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	if gateFailure != nil {
 		return nil, gateFailure
 	}
-	var sdkVerification captchaVerification
+	ticket := captchaTicket{param: shared.Str(verification["captcha_verify_param"]), region: shared.Str(verification["captcha_region"])}
 	defer func() {
 		if err != nil || failure != nil {
-			a.rejectCaptchaVerification(sdkVerification)
+			a.rejectCaptchaTicket(ticket)
 		}
 		if err != nil {
 			finish(upstreamRequestFailure(ctx, err))
@@ -158,17 +158,12 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			finish(failure)
 		}
 	}()
-	headers := shared.M{"X-Device-Mid": r["device_mid"]}
-	if param := shared.Str(verification["captcha_verify_param"]); param != "" {
-		if failure := a.reserveCaptchaTicket(param); failure != nil {
+	var verificationFailure *fault.Failure
+	if ticket.param != "" {
+		if failure := a.reserveCaptchaTicket(ticket.param); failure != nil {
 			return nil, failure
 		}
-		headers["X-Aliyun-Captcha-Verify-Param"] = param
-		headers["X-Aliyun-Captcha-Verify-Region"] = verification["captcha_region"]
-	}
-	var verificationFailure *fault.Failure
-	// Both manual entry points try the browser SDK first; page tickets are the final fallback.
-	if shared.Str(verification["captcha_verify_param"]) == "" {
+	} else {
 		diagnostic["stage"] = "scene"
 		var scene shared.M
 		scene, verificationFailure = a.captchaScene(ctx, r)
@@ -182,7 +177,7 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			} else if trigger == "scheduled" {
 				purpose = captchasdk.CaptchaPurposeScheduledClaim
 			}
-			sdkVerification, verificationFailure = a.captchaHeaders(ctx, r, purpose, true)
+			ticket, verificationFailure = a.claimCaptchaTicket(ctx, r, purpose)
 		}
 		a.prepareProxyFailover(ctx, verificationFailure)
 		if verificationFailure == nil {
@@ -190,16 +185,18 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			if e != nil {
 				return nil, e
 			}
-			if failure := validateCaptchaRequestToken(sdkVerification, r, token); failure != nil {
+			if failure := validateCaptchaRequestToken(ticket, r, token); failure != nil {
 				return nil, failure
-			}
-			for key := range sdkVerification.Headers {
-				headers[key] = sdkVerification.Headers.Get(key)
 			}
 		}
 	}
+	headers := shared.M{"X-Device-Mid": r["device_mid"]}
+	if ticket.param != "" {
+		headers["X-Aliyun-Captcha-Verify-Param"] = ticket.param
+		headers["X-Aliyun-Captcha-Verify-Region"] = ticket.region
+	}
 	res := fault.ApiResult{}
-	diagnostic["ticket_attached"] = shared.Str(headers["X-Aliyun-Captcha-Verify-Param"]) != ""
+	diagnostic["ticket_attached"] = ticket.param != ""
 	if verificationFailure == nil {
 		if e := a.markPendingClaim(r, plan, trigger); e != nil {
 			return nil, e
@@ -221,8 +218,8 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 		diagnostic["initial_http_status"], diagnostic["http_status"] = res.Status, res.Status
 	}
 	if captchasdk.ClaimResponseRequiresVerification(res) {
-		if shared.Str(headers["X-Aliyun-Captcha-Verify-Param"]) != "" {
-			a.rejectCaptchaVerification(sdkVerification)
+		if ticket.param != "" {
+			a.rejectCaptchaTicket(ticket)
 			if failure := fault.ApiResponseFailure(res); failure.Code == "F014" || failure.Code == "F020" {
 				a.invalidateCaptchaScene(a.captchaSceneKey(ctx))
 			}
@@ -320,9 +317,6 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	if logErr := a.recordClaim(entry, shared.Truth(diagnostic["claim_request_started"])); logErr != nil {
 		// The upstream result still stands. The transaction leaves the marker for reconciliation.
 		a.log.Printf("领取结果保存失败: %v", logErr)
-	}
-	if ok {
-		a.acceptCaptchaVerification(ctx, &sdkVerification)
 	}
 	if completed {
 		a.invalidateClaimBalance(id, true)

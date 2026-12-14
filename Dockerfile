@@ -15,16 +15,12 @@ FROM debian:bookworm-slim AS runtime-base
 ARG CAPTCHA_RUNTIME=0
 ARG GRAMMAR_RUNTIME=0
 WORKDIR /app
-COPY captcha_node/package.json captcha_node/package-lock.json ./captcha_node/
 COPY grammar_python/requirements.txt ./grammar_python/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && case "$CAPTCHA_RUNTIME" in \
          0) ;; \
-         1) apt-get install -y --no-install-recommends nodejs npm \
-           && npm --prefix /app/captcha_node ci --omit=dev --ignore-scripts --no-audit --no-fund \
-           && npm cache clean --force \
-           && apt-get purge -y --auto-remove npm ;; \
+         1) apt-get install -y --no-install-recommends nodejs ;; \
          *) echo 'CAPTCHA_RUNTIME must be 0 or 1' >&2; exit 1 ;; \
        esac \
     && case "$GRAMMAR_RUNTIME" in \

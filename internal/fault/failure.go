@@ -6,8 +6,7 @@ import (
 	"zcode2api/internal/shared"
 )
 
-// Describes the model POST only. Verification and other preparatory calls
-// can fail without submitting a generation.
+// InferenceOutcome records delivery of the model POST, excluding preparation.
 type InferenceOutcome string
 
 const (
