@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	accountdata "zcode2api/internal/account"
@@ -222,7 +223,7 @@ func (a *App) currentLoginJWT(ctx context.Context, id string) (string, error) {
 	if account == nil {
 		return "", errAccountRemoved
 	}
-	token := a.accountTokens(account)["zcode_jwt"]
+	token := a.loginJWT(account)
 	if token == "" {
 		return "", fault.Invalid("该账号无 zcode_jwt，无法领取")
 	}
@@ -265,9 +266,25 @@ func (a *App) decodeInferenceJWT(stored string) (string, *fault.Failure) {
 	return token, nil
 }
 
-func (a *App) accountTokens(r shared.M) map[string]string {
+func encryptedAccountTokens(r shared.M) shared.M {
+	return shared.Obj(shared.Parse(r["enc_tokens"], nil))
+}
+
+func (a *App) loginJWT(r shared.M) string {
+	return a.accountTokens(r, "zcode_jwt")["zcode_jwt"]
+}
+
+func (a *App) accountTokens(r shared.M, keys ...string) map[string]string {
+	return a.decryptAccountTokens(encryptedAccountTokens(r), keys...)
+}
+
+// With no keys, read all available credentials for callers such as account transfer.
+func (a *App) decryptAccountTokens(encrypted shared.M, keys ...string) map[string]string {
 	out := map[string]string{}
-	for k, v := range shared.Obj(shared.Parse(r["enc_tokens"], nil)) {
+	for k, v := range encrypted {
+		if len(keys) > 0 && !slices.Contains(keys, k) {
+			continue
+		}
 		s, e := accountdata.Decrypt(shared.Str(v), a.secret)
 		if e == nil {
 			out[k] = s

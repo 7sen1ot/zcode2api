@@ -23,7 +23,7 @@ const Z2ARegistration = (() => {
           <div class="dialog-grid">
             <label class="dialog-field registration-wide">Python 路径<input name="python_path" type="text" autocomplete="off" spellcheck="false" placeholder="留空自动查找"></label>
             <div class="dialog-field registration-wide">
-              <div class="field-label"><label for="registration-env-path">注册配置文件</label>${infoTip('填写服务端文件路径，邮箱和代理服务商凭据从此文件读取。', '注册配置文件')}</div>
+              <div class="field-label"><label for="registration-env-path">注册配置文件</label></div>
               <input id="registration-env-path" name="env_path" type="text" autocomplete="off" spellcheck="false" placeholder="默认读取数据目录下 registration/.env">
             </div>
             <label class="dialog-field">最多尝试次数<input name="max_attempts" type="number" min="1" max="3000" step="1" placeholder="自动计算"></label>

@@ -26,7 +26,7 @@ func (a *App) claimVerification(ctx context.Context, id, plan string, configOnly
 	if account == nil {
 		return nil, fmt.Errorf("账号不存在")
 	}
-	if a.accountTokens(account)["zcode_jwt"] == "" {
+	if a.loginJWT(account) == "" {
 		return nil, fault.Invalid("该账号无 zcode_jwt，无法领取")
 	}
 	ctx = context.WithValue(ctx, manualClaimContextKey{}, true)

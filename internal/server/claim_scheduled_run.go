@@ -369,7 +369,7 @@ func (a *App) runScheduledClaims(ctx context.Context, due time.Time) (shared.M, 
 		}
 		for _, value := range accounts {
 			r := shared.Obj(value)
-			if a.accountTokens(r)["zcode_jwt"] != "" {
+			if a.loginJWT(r) != "" {
 				run.Accounts = append(run.Accounts, &scheduledClaimAccount{ID: shared.Str(r["id"]), Status: "pending", Items: []*scheduledClaimItem{}})
 			}
 		}
@@ -480,7 +480,7 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 	if err := checkpoint(); err != nil {
 		return err
 	}
-	if r == nil || r["status"] == "disabled" || r["status"] == "needs_relogin" || a.accountTokens(r)["zcode_jwt"] == "" {
+	if r == nil || r["status"] == "disabled" || r["status"] == "needs_relogin" || a.loginJWT(r) == "" {
 		account.Result = shared.M{"ok": false, "message": "账号不存在、已停用或需要重新登录"}
 		finishScheduledAccount(account)
 		return nil

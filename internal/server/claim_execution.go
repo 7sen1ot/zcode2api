@@ -47,7 +47,7 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	if r == nil {
 		return nil, fmt.Errorf("账号不存在")
 	}
-	token := a.accountTokens(r)["zcode_jwt"]
+	token := a.loginJWT(r)
 	if token == "" {
 		return nil, fmt.Errorf("该账号无 zcode_jwt，无法领取")
 	}
@@ -371,7 +371,7 @@ func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time
 		}
 		r := shared.Obj(v)
 		id := shared.Str(r["id"])
-		if a.accountTokens(r)["zcode_jwt"] == "" {
+		if a.loginJWT(r) == "" {
 			continue
 		}
 		checked++

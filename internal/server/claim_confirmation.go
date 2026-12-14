@@ -21,7 +21,7 @@ func pendingClaimPrefix(id string) string { return "pending_claim:" + id + ":" }
 func pendingClaimKey(id, plan string) string { return pendingClaimPrefix(id) + shared.Hash(plan) }
 
 func (a *App) claimAccountScope(account shared.M) string {
-	identity := accountdata.JwtPayload(a.accountTokens(account)["zcode_jwt"])
+	identity := accountdata.JwtPayload(a.loginJWT(account))
 	return shared.JSONHash([]any{a.origin, account["id"], account["customer_id"], identity["user_id"], identity["sub"]})
 }
 

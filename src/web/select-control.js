@@ -5,7 +5,7 @@ function enhanceSelects(root) {
     if (selectControls.has(select)) { syncSelect(select); return; }
     const labels = [...new Set([...select.labels, select.closest('label')].filter(Boolean))];
     const labelContent = labels[0]?.cloneNode(true);
-    labelContent?.querySelectorAll('select, input, button, small, .info-tip').forEach(node => node.remove());
+    labelContent?.querySelectorAll('select, input, button, small').forEach(node => node.remove());
     const label = select.getAttribute('aria-label') || labelContent?.textContent.trim() || '选择选项';
     const id = `select-list-${++selectId}`;
     const wrapper = document.createElement('span');

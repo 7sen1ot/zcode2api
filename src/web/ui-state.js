@@ -1,5 +1,6 @@
 'use strict';
 
+const PAGE_REFRESH_INTERVAL_MS = 30000;
 const PAGES = [
   ['dashboard', '仪表盘', 'dashboard'], '|',
   ['accounts', '账号', 'users'], ['claims', '领卡', 'gift'], ['keys', '密钥', 'key'], '|',

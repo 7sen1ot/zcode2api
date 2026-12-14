@@ -21,14 +21,18 @@ type profileEntry struct {
 }
 
 func (a *App) accountLoginProvider(r shared.M) string {
-	return accountdata.LoginProvider(shared.Str(r["family"]), a.accountTokens(r))
+	return accountdata.LoginProvider(shared.Str(r["family"]), a.accountTokens(r, "active_provider"))
 }
 
 func (a *App) sameLoginSession(left, right shared.M) bool {
 	if left == nil || right == nil || left["id"] != right["id"] || left["family"] != right["family"] || left["customer_id"] != right["customer_id"] {
 		return false
 	}
-	l, r := a.accountTokens(left), a.accountTokens(right)
+	if stored, ok := left["enc_tokens"].(string); ok && stored == right["enc_tokens"] {
+		return true
+	}
+	l := a.accountTokens(left, "active_provider", "zcode_jwt", "session_revision")
+	r := a.accountTokens(right, "active_provider", "zcode_jwt", "session_revision")
 	return accountdata.LoginProvider(shared.Str(left["family"]), l) == accountdata.LoginProvider(shared.Str(right["family"]), r) && l["zcode_jwt"] == r["zcode_jwt"] && l["session_revision"] == r["session_revision"]
 }
 
@@ -83,7 +87,7 @@ func (a *App) updateAccountStatusIfCurrent(snapshot, balance, fields shared.M) (
 }
 
 func (a *App) encryptedTokenChanges(account, changes shared.M) (shared.M, error) {
-	enc := shared.Obj(shared.Parse(account["enc_tokens"], nil))
+	enc := encryptedAccountTokens(account)
 	for key, value := range changes {
 		if value == nil || shared.Str(value) == "" {
 			delete(enc, key)
@@ -243,8 +247,8 @@ func (a *App) refreshLoginProfile(ctx context.Context, r shared.M, tokens map[st
 		return nil
 	}
 	changes, fields := shared.M{}, shared.M{}
-	if shared.JSON(profile) != tokens["provider_user_info"] {
-		changes["provider_user_info"] = shared.JSON(profile)
+	if encoded := shared.JSON(profile); encoded != tokens["provider_user_info"] {
+		changes["provider_user_info"] = encoded
 	}
 	linked := shared.M{"active_provider": accountdata.LoginProvider(shared.Str(r["family"]), tokens)}
 	accountdata.AttachLinkedBigModel(linked, identity, shared.Obj(data["bigmodel"]))
@@ -267,23 +271,21 @@ func (a *App) refreshLoginProfile(ctx context.Context, r shared.M, tokens map[st
 // Read only completed profile lookups and persisted identity fields. Opening
 // the claims page must not start an upstream request just to display a name.
 func (a *App) cachedPlatformName(r shared.M) any {
+	var name any
 	a.mu.Lock()
 	cached := a.profiles[shared.Str(r["id"])]
 	if cached != nil && cached.Key == profileCacheKey(r) {
 		select {
 		case <-cached.Done:
-			name := cached.Name
-			a.mu.Unlock()
-			if name != nil {
-				return name
-			}
+			name = cached.Name
 		default:
-			a.mu.Unlock()
 		}
-	} else {
-		a.mu.Unlock()
 	}
-	tokens := a.accountTokens(r)
+	a.mu.Unlock()
+	if name != nil {
+		return name
+	}
+	tokens := a.accountTokens(r, "provider_user_info", "business_token", "web_jwt", "zcode_jwt")
 	if name := profileName(shared.Obj(shared.Parse(tokens["provider_user_info"], nil))); name != nil {
 		return name
 	}

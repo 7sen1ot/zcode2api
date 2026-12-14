@@ -16,7 +16,7 @@ import (
 	"zcode2api/internal/storage"
 )
 
-const balanceCacheTTL = 2 * time.Second
+const balanceCacheTTL = 5 * time.Second
 
 const balanceSnapshotBaseline = time.Minute
 
@@ -367,11 +367,11 @@ func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M) (shared.M, e
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	t := a.accountTokens(r)
+	t := a.accountTokens(r, "zcode_jwt")
 	if accountdata.LoginJWTExpired(t) {
 		return shared.M{"ok": false, "authFailed": true, "httpStatus": 401, "failure_kind": "auth", "error_code": "login_expired", "reason": "ZCode 登录已过期，请重新授权"}, nil
 	}
-	res, e := a.api(ctx, r, "GET", "/api/v1/zcode-plan/billing/balance?app_version="+a.zcodeVersion(), shared.Str(t["zcode_jwt"]), nil, shared.M{"X-Device-Mid": r["device_mid"], "X-Request-Id": shared.UUID()}, a.jar(shared.Str(r["id"])))
+	res, e := a.api(ctx, r, "GET", "/api/v1/zcode-plan/billing/balance?app_version="+a.zcodeVersion(), t["zcode_jwt"], nil, shared.M{"X-Device-Mid": r["device_mid"], "X-Request-Id": shared.UUID()}, a.jar(shared.Str(r["id"])))
 	if e != nil {
 		return nil, e
 	}
@@ -434,12 +434,16 @@ func (a *App) applyBalance(r, b shared.M) (string, error) {
 	if err != nil {
 		return shared.Str(r["status"]), err
 	}
-	fields := shared.M{"status": "active", "zcode_jwt_last_ok_at": shared.NowMS(), "last_ok_at": shared.NowMS(), "fail_streak": 0, "last_error": nil, "capabilities": b["capabilities"], "last_balance": b["raw"], "card_expires_at": nil}
+	checkedAt := shared.NowMS()
+	fields := shared.M{"status": "active", "zcode_jwt_last_ok_at": checkedAt, "last_ok_at": checkedAt, "fail_streak": 0, "last_error": nil, "capabilities": b["capabilities"], "last_balance": b["raw"], "card_expires_at": nil}
 	if c := shared.Obj(b["card"]); len(c) > 0 {
 		fields["card_started_at"], fields["card_expires_at"] = c["startedAt"], c["endsAt"]
 	}
 	changed := balancePayloadFingerprint(shared.Parse(r["last_balance"], nil)) != balancePayloadFingerprint(b["raw"])
 	for key, value := range fields {
+		if changed {
+			break
+		}
 		if key == "last_balance" || key == "last_ok_at" || key == "zcode_jwt_last_ok_at" {
 			continue
 		}
@@ -447,9 +451,9 @@ func (a *App) applyBalance(r, b shared.M) (string, error) {
 		if key == "capabilities" {
 			previous = shared.Parse(previous, []any{})
 		}
-		changed = changed || shared.JSON(previous) != shared.JSON(value)
+		changed = shared.JSON(previous) != shared.JSON(value)
 	}
-	if changed || shared.NowMS()-shared.Integer(r["last_ok_at"]) >= balanceSnapshotBaseline.Milliseconds() {
+	if changed || checkedAt-shared.Integer(r["last_ok_at"]) >= balanceSnapshotBaseline.Milliseconds() {
 		if err := a.persistAccountFields(id, fields); err != nil {
 			return shared.Str(r["status"]), err
 		}

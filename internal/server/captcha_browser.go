@@ -342,7 +342,7 @@ func (a *App) prepareScheduledClaimBrowser(parent context.Context, due time.Time
 			break
 		}
 		account := shared.Obj(value)
-		if a.accountTokens(account)["zcode_jwt"] == "" {
+		if a.loginJWT(account) == "" {
 			continue
 		}
 		return a.prepareClaimBrowser(claimBatchAccountProxyContext(ctx, 0), options, account)

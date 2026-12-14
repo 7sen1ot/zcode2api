@@ -77,7 +77,7 @@ func (a *App) pollAccount(ctx context.Context, id string) {
 	if r == nil || r["status"] == "disabled" {
 		return
 	}
-	tokens := a.accountTokens(r)
+	tokens := a.accountTokens(r, "zcode_jwt", "web_jwt")
 	a.cookieNotice(r, tokens)
 	if r["status"] == "web_only" {
 		defer a.scheduleNext(id, max(time.Second, time.Duration(shared.Num(a.configValue("web_only_ping_min"))*float64(time.Minute))))
@@ -273,9 +273,9 @@ func (a *App) verify(ctx context.Context, r shared.M) (shared.M, error) {
 	if r["status"] == "disabled" {
 		return shared.M{"ok": false, "status": "disabled", "reason": "账号已停用"}, nil
 	}
-	t := a.accountTokens(r)
-	if !shared.Truth(t["zcode_jwt"]) {
-		if shared.Truth(t["web_jwt"]) {
+	t := a.accountTokens(r, "zcode_jwt", "web_jwt")
+	if t["zcode_jwt"] == "" {
+		if t["web_jwt"] != "" {
 			return a.checkWebSession(ctx, r, t["web_jwt"], true)
 		}
 		return shared.M{"ok": false, "status": "unverified", "reason": "缺少可用凭据"}, nil

@@ -244,7 +244,7 @@ function claimAccountMarkup(preview, account = {}) {
     </div>`).join('');
     return `<div class="daily-claim-row${preview.stale ? ' query-stale' : ''}">
     ${accountNameMarkup({ ...account, id: preview.account_id }, 'claim-account')}
-    <div class="daily-claim-status"><p class="daily-claim-feedback" role="status"></p>${details ? infoTip(details, '查询状态') : ''}</div>
+    <div class="daily-claim-status"><p class="daily-claim-feedback" role="status"></p>${details ? `<small class="warn-text">${esc(details)}</small>` : ''}</div>
     <div class="daily-claim-grants">${grants.length > 1 ? `<details><summary class="disclosure-link">${grants.length} 项额度</summary>${items}</details>` : items}</div>
     <div class="daily-claim-action"><button type="button" class="btn" data-claim-skip aria-label="取消 ${esc(name)} 的验证" hidden>取消验证</button><button type="button" class="btn primary" data-claim="${esc(preview.account_id)}" data-plan="${esc(plan.plan_id)}" aria-label="领取 ${esc(name)} 的每日免费 Token">领取</button></div>
   </div>`;
@@ -381,7 +381,7 @@ function pageClaims(main) {
   const pageSize = 8;
   main.innerHTML = `${pagehead('领卡中心', '<button type="button" class="btn" id="claims-refresh">' + icon('refresh', 14) + '刷新</button>')}
     <section class="daily-claim-card fade-up" aria-labelledby="daily-claim-title">
-      <header class="daily-claim-header"><div class="daily-claim-title"><span class="daily-claim-icon">${icon('gift', 22)}</span><h2 id="daily-claim-title">每日免费 Token</h2></div><div class="daily-claim-actions"><div class="daily-claim-schedule"><span class="time-field control-compact" id="claims-time-field"><input id="claims-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5" value="19:02" disabled aria-label="每日定时领取时间（北京时间）"><button type="button" class="time-field-trigger" id="claims-time-trigger" aria-label="选择定时领取时间" aria-expanded="false" aria-haspopup="dialog" aria-controls="claims-time-pop" disabled>${icon('timer', 13)}</button><span class="time-field-pop control-compact" id="claims-time-pop" hidden role="dialog" aria-label="选择定时领取时间"><span class="time-field-col" data-unit="hour" role="group" aria-label="小时"></span><span class="time-field-col" data-unit="minute" role="group" aria-label="分钟"></span></span></span><label for="claims-schedule">定时领取（北京时间）<input id="claims-schedule" type="checkbox" role="switch" disabled></label><span id="claims-schedule-info">${infoTip('定时领取使用服务端无头浏览器。请保持服务运行，并在「设置 → 上游安全验证」配置浏览器。', '定时领取')}</span></div><button type="button" class="btn" id="claims-stop" hidden>停止剩余领取</button><button type="button" class="btn primary" id="claims-all" disabled>全部领取</button></div></header>
+      <header class="daily-claim-header"><div class="daily-claim-title"><span class="daily-claim-icon">${icon('gift', 22)}</span><h2 id="daily-claim-title">每日免费 Token</h2></div><div class="daily-claim-actions"><div class="daily-claim-schedule"><span class="time-field control-compact" id="claims-time-field"><input id="claims-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5" value="19:02" disabled aria-label="每日定时领取时间（北京时间）"><button type="button" class="time-field-trigger" id="claims-time-trigger" aria-label="选择定时领取时间" aria-expanded="false" aria-haspopup="dialog" aria-controls="claims-time-pop" disabled>${icon('timer', 13)}</button><span class="time-field-pop control-compact" id="claims-time-pop" hidden role="dialog" aria-label="选择定时领取时间"><span class="time-field-col" data-unit="hour" role="group" aria-label="小时"></span><span class="time-field-col" data-unit="minute" role="group" aria-label="分钟"></span></span></span><label for="claims-schedule">定时领取（北京时间）<input id="claims-schedule" type="checkbox" role="switch" disabled></label></div><button type="button" class="btn" id="claims-stop" hidden>停止剩余领取</button><button type="button" class="btn primary" id="claims-all" disabled>全部领取</button></div></header>
       <div id="claims-content" class="daily-claim-list" aria-busy="true"><div class="skeleton-block"></div></div>
       <footer class="daily-claim-footer"><span id="claims-update" class="result-count" aria-live="polite">正在查询…</span><span id="claims-summary" class="result-count" role="status"></span><div class="daily-claim-footer-end"><div id="claims-notice"></div><nav class="pager" id="claims-pages" aria-label="可领取账号分页" hidden></nav></div></footer>
     </section>`;
@@ -445,25 +445,6 @@ function pageClaims(main) {
     const time = schedule?.time || '19:02';
     $('#claims-time', main).value = time;
     timeField.highlight();
-    const details = ['定时领取使用服务端无头浏览器，关闭网页后仍会运行。浏览器依赖在「设置 → 上游安全验证」配置。'];
-    if (schedule?.browser_window) {
-      const window = schedule.browser_window;
-      const clock = value => new Date(value).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit' });
-      details.push(`无头浏览器运行时段为 ${clock(window.start_at)}–${clock(window.end_at)}，任务完成后提前退出。`);
-    }
-    if (scheduleError) details.push('设置读取失败：' + scheduleError);
-    if (schedule?.next_run_at) details.push('下次执行：' + new Date(schedule.next_run_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '。');
-    const last = schedule?.last_run;
-    if (last?.started_at) {
-      const date = new Date(last.finished_at || last.started_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
-      const pending = last.pending_manual ?? (last.results || []).filter(result => result.requires_verification).length;
-      const state = { running: '执行中', retry_wait: '等待恢复', completed: '已完成', partial: '部分成功', failed: '领取失败', needs_verification: '待浏览器验证', interrupted: '已中断' }[last.status] || last.status;
-      details.push(`上次执行：${date}，${state}，已领取 ${last.claimed || 0} 张${last.failed ? `，失败 ${last.failed} 项` : ''}${pending ? `，${pending} 项待浏览器验证` : ''}。`);
-      if (last.next_retry_at && schedule.enabled) details.push('恢复时间：' + new Date(last.next_retry_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '。');
-      const reasons = [...new Set((last.results || []).filter(result => !result.ok && !result.no_cards).map(result => result.error || result.message).filter(Boolean))];
-      if (reasons.length) details.push('未领取原因：' + reasons.join('；'));
-    }
-    $('#claims-schedule-info', main).innerHTML = infoTip(details.join('\n'), '定时领取');
   }
   function paint() {
     if (!active()) return;
@@ -475,10 +456,11 @@ function pageClaims(main) {
       : loading ? '<div class="skeleton-block"></div>'
       : '<div class="daily-claim-empty">' + icon('gift', 28) + `<p${discoveryError || failures.length ? ' role="alert"' : ''}>${discoveryError || failures.length ? '查询未完成，请刷新重试' : '暂无可领取的卡片'}</p></div>`;
     const notices = [];
-    if (failures.length) notices.push(`<span class="warn-text">${failures.length} 个账号未更新</span>${infoTip(failures.map(preview => `${accountFor(preview.account_id).platform_name || preview.label || '账号'}：${preview.error}${preview.stale ? '（保留上次有效结果）' : ''}`).join('\n'), '账号查询失败')}`);
-    if (discoveryError) notices.push(infoTip(discoveryError, '查询失败'));
-    if (accountsError) notices.push(infoTip('官方账号信息暂不可用：' + accountsError, '账号信息'));
-    $('#claims-notice', main).innerHTML = notices.join('');
+    if (failures.length) notices.push(failures.length + ' 个账号未更新');
+    if (scheduleError) notices.push('定时设置读取失败：' + scheduleError);
+    if (discoveryError) notices.push(discoveryError);
+    if (accountsError) notices.push('官方账号信息暂不可用：' + accountsError);
+    $('#claims-notice', main).textContent = notices.join('；');
     const pager = $('#claims-pages', main);
     pager.hidden = pages === 1;
     pager.innerHTML = pages > 1 ? `<button type="button" data-claim-page="-1" aria-label="上一页可领取账号" ${page === 1 ? 'disabled' : ''}>‹</button><span>${page} / ${pages}</span><button type="button" data-claim-page="1" aria-label="下一页可领取账号" ${page === pages ? 'disabled' : ''}>›</button>` : '';

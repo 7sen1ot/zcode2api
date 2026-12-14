@@ -161,9 +161,9 @@ async function pageSettings(main, read) {
         <label class="f" for="s-log-retention">调用记录保留天数<input id="s-log-retention" type="number" min="1" step="1" required value="${esc(s.usage_log_retention_days)}"></label>
       </div>`)}
       ${settingsPanel('template', `
-        <div class="settings-fields"><label class="f" for="s-template-mode"><span>模板类型 ${infoTip(`main 使用 ZCode ${s.zcode_fingerprint_version} 的默认提示词。subagent 可勾选要添加的段落。`, '请求模板')}</span><select id="s-template-mode" required><option value="main">main（默认）</option><option value="subagent">subagent</option></select></label></div>
+        <div class="settings-fields"><label class="f" for="s-template-mode"><span>模板类型</span><select id="s-template-mode" required><option value="main">main（默认）</option><option value="subagent">subagent</option></select></label></div>
         <div class="settings-stack template-custom-fields" id="s-subagent-options" hidden>
-          <div class="template-identity"><code aria-label="固定身份标识">You are ZCode, an interactive agent</code>${infoTip('全部取消勾选时，模板正文为空。', '固定身份标识')}</div>
+          <div class="template-identity"><code aria-label="固定身份标识">You are ZCode, an interactive agent</code></div>
           <div class="settings-fields" role="group" aria-label="subagent 可选正文">
             <label class="settings-check"><input id="s-subagent-insert" type="checkbox"><span>Web 插入内容</span></label>
             <label class="settings-check"><input id="s-subagent-harness" type="checkbox"><span>Harness</span></label>
@@ -172,20 +172,20 @@ async function pageSettings(main, read) {
             <label class="settings-check"><input id="s-subagent-finishing-work" type="checkbox"><span>Finishing work</span></label>
             <label class="settings-check"><input id="s-subagent-memory-notes" type="checkbox"><span>Memory, notes and feedback</span></label>
           </div>
-          <div class="code-field template-custom-fields" id="s-template-custom-fields" hidden><label class="f" for="s-subagent-template"><span>插入内容 ${infoTip('插入内容排在所选固定段落之前，客户端指令追加在末尾。', '插入内容')}</span></label><textarea id="s-subagent-template" class="code-input" rows="10" spellcheck="false" maxlength="262144" placeholder="留空使用 internal/server/system-prompt.md">${esc(s.zcode_subagent_template || '')}</textarea></div>
+          <div class="code-field template-custom-fields" id="s-template-custom-fields" hidden><label class="f" for="s-subagent-template"><span>插入内容</span></label><textarea id="s-subagent-template" class="code-input" rows="10" spellcheck="false" maxlength="262144" placeholder="留空使用 internal/server/system-prompt.md">${esc(s.zcode_subagent_template || '')}</textarea></div>
         </div>
       `)}
       ${settingsPanel('poll', `<div class="settings-fields">
         <label class="f">轮询间隔（秒）<input id="s-poll" type="number" min="1" step="1" required value="${s.poll_interval_sec}"></label>
-        <label class="f" for="s-jitter"><span>随机抖动（秒） ${infoTip('分散多个账号的余额检查时间。', '随机抖动')}</span><input id="s-jitter" type="number" min="0" step="1" required value="${s.poll_jitter_sec}"></label>
+        <label class="f" for="s-jitter"><span>随机抖动（秒）</span><input id="s-jitter" type="number" min="0" step="1" required value="${s.poll_jitter_sec}"></label>
         <label class="f" for="s-conc"><span>并发账号数</span><input id="s-conc" type="number" min="1" max="${RUNTIME?.account_operation_concurrency ?? 3}" step="1" required value="${s.poll_concurrency}"></label>
       </div>`)}
       ${settingsPanel('captcha', `
         <div class="settings-subsection"><h3>领卡与注册</h3><div class="settings-fields">
-          <div class="field-group f"><span>服务端浏览器 ${infoTip('领卡和注册共用无头浏览器配置。手动领卡时，如需人工验证，可在领卡页完成。', '浏览器模式')}</span><strong>Playwright 无头模式</strong><small id="s-claim-browser-status" class="runtime-status" role="status" aria-live="polite">正在检测浏览器依赖…</small></div>
-          <label class="f" for="s-captcha-node"><span>Node.js 可执行文件 ${infoTip('需要 Node.js 18 或更高版本。自动安装 Playwright 驱动时还需要 npm。', 'Node.js 依赖')}</span><input id="s-captcha-node" value="${esc(captcha.node_path)}" placeholder="node"><small id="s-node-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
-          <label class="f" for="s-playwright-path"><span>Playwright 驱动目录 ${infoTip('可填写 playwright-core 或 playwright 包目录，也可填写包含它的 node_modules 或项目目录。', 'Playwright 搜索路径')}</span><input id="s-playwright-path" value="${esc(captcha.playwright_path)}" placeholder="留空自动检测"><small id="s-playwright-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
-          <div class="mihomo-field" id="claim-browser-fields"><div class="mihomo-field-heading"><label for="s-browser-path">浏览器路径</label><span>${infoTip('留空时优先查找 Chromium Headless Shell，也可使用本机的 Chromium、Chrome 或 Edge。', '服务端浏览器路径')} <button type="button" class="btn proxy-small-button" id="s-browser-install" disabled>检测中…</button></span></div><input id="s-browser-path" value="${esc(captcha.browser_path)}" placeholder="留空自动检测"><small id="s-browser-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></div>
+          <div class="field-group f"><span>服务端浏览器</span><strong>Playwright 无头模式</strong><small id="s-claim-browser-status" class="runtime-status" role="status" aria-live="polite">正在检测浏览器依赖…</small></div>
+          <label class="f" for="s-captcha-node"><span>Node.js 可执行文件</span><input id="s-captcha-node" value="${esc(captcha.node_path)}" placeholder="node"><small id="s-node-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
+          <label class="f" for="s-playwright-path"><span>Playwright 驱动目录</span><input id="s-playwright-path" value="${esc(captcha.playwright_path)}" placeholder="留空自动检测"><small id="s-playwright-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></label>
+          <div class="mihomo-field" id="claim-browser-fields"><div class="mihomo-field-heading"><label for="s-browser-path">浏览器路径</label><span> <button type="button" class="btn proxy-small-button" id="s-browser-install" disabled>检测中…</button></span></div><input id="s-browser-path" value="${esc(captcha.browser_path)}" placeholder="留空自动检测"><small id="s-browser-status" class="runtime-status" role="status" aria-live="polite">检测中…</small></div>
         </div></div>
         <div class="settings-subsection"><h3>领卡验证</h3><div class="settings-fields">
           <label class="f">验证超时（毫秒）<input id="s-captcha-timeout" type="number" min="5000" max="120000" step="1" required value="${captcha.timeout_ms}"></label>
@@ -197,7 +197,7 @@ async function pageSettings(main, read) {
         <div id="proxy-manual-fields" class="settings-fields"><label class="f settings-wide" for="s-proxy-urls"><span>代理地址（每行一个）</span><textarea id="s-proxy-urls" class="code-input" rows="3" spellcheck="false" placeholder="http://127.0.0.1:7890&#10;http://user:password@proxy.example:8080">${esc(proxy.urls.join('\n'))}</textarea></label></div>
         <div id="proxy-subscription-fields" class="settings-subsection">
           <h3>节点订阅</h3><div class="settings-fields">
-          <label class="f settings-wide" for="s-proxy-subscription"><span>HTTPS 订阅地址 ${infoTip('支持 VLESS TCP/WS、Hysteria2、HTTP/HTTPS，最多 64 个节点。', '订阅地址')}</span><input id="s-proxy-subscription" type="text" autocomplete="off" spellcheck="false" value="${esc(proxy.subscription_url)}" placeholder="https://provider.example/subscribe?token=…"></label>
+          <label class="f settings-wide" for="s-proxy-subscription"><span>HTTPS 订阅地址</span><input id="s-proxy-subscription" type="text" autocomplete="off" spellcheck="false" value="${esc(proxy.subscription_url)}" placeholder="https://provider.example/subscribe?token=…"></label>
           <div class="mihomo-field"><div class="mihomo-field-heading"><label for="s-proxy-mihomo">Mihomo 可执行文件</label><span class="mihomo-field-actions"><a class="text-action" href="https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.33" target="_blank" rel="noopener noreferrer">手动下载</a><button type="button" class="btn proxy-small-button" id="s-mihomo-install" disabled title="${esc(mihomoTarget ? `安装到服务端 ${mihomoTarget}` : '安装 Mihomo')}">安装 Mihomo</button></span></div><input id="s-proxy-mihomo" value="${esc(proxy.mihomo_path)}" placeholder="mihomo"><small id="s-mihomo-status" role="status" aria-live="polite"></small></div>
           <label class="f">订阅刷新间隔（秒）<input id="s-proxy-refresh" type="number" min="60" max="86400" step="1" value="${proxy.refresh_interval_sec}"></label></div>
         </div>
@@ -210,8 +210,8 @@ async function pageSettings(main, read) {
         <div id="s-proxy-result" class="proxy-test-results hidden" role="status" aria-live="polite"></div>
       `)}
       ${settingsPanel('gateway', `
-        <div class="settings-fields"><label class="f" for="s-level"><span>默认思考强度 ${infoTip('优先级为客户端、密钥、此处设置。低强度仍开启思考，客户端关闭思考时不覆盖。始终思考的模型可能返回 1210，此时请在客户端开启思考。', '思考强度')}</span><select id="s-level" required><option value="low">低（low）</option><option value="high">高（high）</option><option value="max">最高（max）</option></select></label></div>
-        <div class="settings-fields"><label class="f" for="s-app-version"><span>ZCode 上游版本 ${infoTip('保存后用于新请求的版本头和版本参数，不改变提示词模板。', 'ZCode 上游版本')}</span><input id="s-app-version" value="${esc(s.zcode_app_version)}" required maxlength="32" pattern="[0-9]+[.][0-9]+[.][0-9]+" placeholder="4.2.0" title="请输入三段数字，例如 4.2.0" spellcheck="false"></label></div>
+        <div class="settings-fields"><label class="f" for="s-level"><span>默认思考强度</span><select id="s-level" required><option value="low">低（low）</option><option value="high">高（high）</option><option value="max">最高（max）</option></select></label></div>
+        <div class="settings-fields"><label class="f" for="s-app-version"><span>ZCode 上游版本</span><input id="s-app-version" value="${esc(s.zcode_app_version)}" required maxlength="32" pattern="[0-9]+[.][0-9]+[.][0-9]+" placeholder="4.2.0" title="请输入三段数字，例如 4.2.0" spellcheck="false"></label></div>
         <div class="settings-subsection"><h3>高级参数</h3>
           <div class="settings-fields">
             <div class="code-field">

@@ -3,7 +3,6 @@
 globalThis.Z2ALogs = (() => {
   const fields = ['q', 'hours', 'status', 'error_code', 'model', 'account', 'key', 'since', 'until'];
   const defaults = () => Object.fromEntries(fields.map(name => [name, ['q', 'since', 'until'].includes(name) ? '' : 'all']));
-  const refreshInterval = 3000, fullRefreshInterval = 15000;
   let filters = defaults(), logPage = 1, logSnapshot = null, logLive = true;
   let lastFullRefreshAt = 0;
   function errorText(row) {
@@ -66,7 +65,7 @@ globalThis.Z2ALogs = (() => {
     const live = logLive && logPage === 1;
     button.classList.remove('is-reconnecting');
     button.setAttribute('aria-pressed', String(live));
-    setActionHint(button, live ? `约每 ${refreshInterval / 1000} 秒刷新；编辑筛选、查看详情时暂缓` : !logLive ? '开启实时刷新' : '查看历史时暂停；点击返回最新记录');
+    setActionHint(button, live ? `约每 ${PAGE_REFRESH_INTERVAL_MS / 1000} 秒刷新；编辑筛选、查看详情时暂缓` : !logLive ? '开启实时刷新' : '查看历史时暂停；点击返回最新记录');
     button.lastChild.textContent = live ? '实时' : '已暂停';
   }
   function queryFor(fresh = false) {
@@ -90,12 +89,13 @@ globalThis.Z2ALogs = (() => {
     const active = main.ownerDocument.activeElement;
     const focused = active?.matches('#lf-q') ? { start: active.selectionStart, end: active.selectionEnd } : null;
     const advancedOpen = main.querySelector('#log-advanced')?.open;
-    const checkSnapshot = options.live && logSnapshot && Date.now() - lastFullRefreshAt < fullRefreshInterval;
+    const requestedAt = Date.now();
+    const checkSnapshot = options.live && logSnapshot && requestedAt - lastFullRefreshAt < PAGE_REFRESH_INTERVAL_MS;
     const data = await api(checkSnapshot ? url + '&known_snapshot=' + encodeURIComponent(logSnapshot.snapshot) : url, { cache: 'no-store' });
     if (queryFor(options.live) !== url) return;
     if (options.live && (!previousPanel?.isConnected || !canAutoRefresh(main))) return;
     if (data.unchanged) { updateLiveButton(main); return; }
-    lastFullRefreshAt = Date.now();
+    lastFullRefreshAt = requestedAt;
     logPage = data.page;
     logSnapshot = { snapshot: data.snapshot, as_of: data.as_of };
     const fingerprint = JSON.stringify([data.items, data.total, data.pages, data.page_size, data.summary, data.filters]);
@@ -201,5 +201,5 @@ globalThis.Z2ALogs = (() => {
     main.querySelector('.log-calls')?.scrollTo({ left: scroll.tableX, behavior: 'instant' });
     if (options.live && (view.scrollX !== scroll.x || view.scrollY !== scroll.y)) view.scrollTo({ left: scroll.x, top: scroll.y, behavior: 'instant' });
   }
-  return Object.freeze({ routeValues, restoreRoute, render, canAutoRefresh, refreshFailed, refreshInterval });
+  return Object.freeze({ routeValues, restoreRoute, render, canAutoRefresh, refreshFailed });
 })();

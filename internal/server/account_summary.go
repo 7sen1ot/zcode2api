@@ -11,14 +11,14 @@ import (
 
 func (a *App) publicAccount(r shared.M) shared.M {
 	m := shared.Clone(r)
-	tokens := shared.Obj(shared.Parse(m["enc_tokens"], nil))
+	tokens := encryptedAccountTokens(r)
 	delete(m, "enc_tokens")
-	kinds := []any{}
+	kinds := make([]any, 0, len(tokens))
 	for k := range tokens {
 		kinds = append(kinds, k)
 	}
 	m["token_kinds"] = kinds
-	plain := a.accountTokens(r)
+	plain := a.decryptAccountTokens(tokens, "active_provider", "business_customer_id", "zcode_jwt")
 	m["login_provider"] = accountdata.LoginProvider(shared.Str(r["family"]), plain)
 	m["business_customer_id"] = shared.Nullable(plain["business_customer_id"])
 	m["zcode_jwt_expires_at"] = accountdata.OptionalExpiry(accountdata.JwtExpiresAt(plain["zcode_jwt"]))
@@ -27,7 +27,6 @@ func (a *App) publicAccount(r shared.M) shared.M {
 	}
 	m["capabilities"] = shared.Parse(m["capabilities"], []any{})
 	m["last_balance"] = shared.Parse(m["last_balance"], nil)
-	m["platform_name"] = r["platform_name"]
 	return m
 }
 
@@ -60,8 +59,6 @@ func (a *App) accountOverview(ctx context.Context, now int64) shared.M {
 }
 
 func (a *App) summary(ctx context.Context) (shared.M, error) {
-	out := shared.M{"accounts": []any{}, "totalRemaining": 0, "totalUsed": 0, "totalGranted": 0, "totalPending": 0, "activeCount": 0, "count": 0}
-	accounts := []any{}
 	now := shared.NowMS()
 	deltas := map[string]any{}
 	for _, v := range a.rowsContext(ctx, "SELECT account_id,SUM(delta) n FROM (SELECT account_id,MAX(0,MAX(used_units)-MIN(used_units)) delta FROM quota_snapshots WHERE ts>=? GROUP BY account_id,bucket_id) GROUP BY account_id", now-86400000) {
@@ -73,12 +70,15 @@ func (a *App) summary(ctx context.Context) (shared.M, error) {
 		return nil, err
 	}
 	a.addPlatformNames(ctx, rows)
+	accounts := make([]any, 0, len(rows))
+	var totalRemaining, totalUsed, totalGranted, totalPending float64
+	var activeCount int
 	for _, v := range rows {
 		r := shared.Obj(v)
 		m := a.publicAccount(r)
 		d := accountdata.BalancePayload(m["last_balance"])
 		buckets, pending := []any{}, []any{}
-		remaining, used, total, pendingTotal := float64(0), float64(0), float64(0), float64(0)
+		var remaining, used, total, pendingTotal float64
 		ents := map[string]bool{}
 		for _, x := range accountdata.LiveBalances(d, now) {
 			b := shared.Obj(x)
@@ -106,9 +106,10 @@ func (a *App) summary(ctx context.Context) (shared.M, error) {
 		sort.Slice(pending, func(i, j int) bool {
 			return shared.Integer(shared.Obj(pending[i])["effective_at"]) < shared.Integer(shared.Obj(pending[j])["effective_at"])
 		})
-		m["remaining"], m["used"], m["total"] = remaining, used, total
 		if len(d) == 0 {
 			m["remaining"], m["used"], m["total"] = nil, nil, nil
+		} else {
+			m["remaining"], m["used"], m["total"] = remaining, used, total
 		}
 		m["pending_buckets"], m["pending_total"], m["quota_buckets"] = pending, pendingTotal, buckets
 		m["balance_checked_at"] = r["zcode_jwt_last_ok_at"]
@@ -118,14 +119,17 @@ func (a *App) summary(ctx context.Context) (shared.M, error) {
 		}
 		m["delta24h"] = shared.Num(deltas[shared.Str(r["id"])])
 		accounts = append(accounts, m)
-		out["totalRemaining"] = shared.Num(out["totalRemaining"]) + remaining
-		out["totalUsed"] = shared.Num(out["totalUsed"]) + used
-		out["totalGranted"] = shared.Num(out["totalGranted"]) + total
-		out["totalPending"] = shared.Num(out["totalPending"]) + pendingTotal
+		totalRemaining += remaining
+		totalUsed += used
+		totalGranted += total
+		totalPending += pendingTotal
 		if shared.Str(r["status"]) == "active" {
-			out["activeCount"] = shared.Num(out["activeCount"]) + 1
+			activeCount++
 		}
 	}
-	out["accounts"], out["count"] = accounts, len(accounts)
-	return out, nil
+	return shared.M{
+		"accounts": accounts, "count": len(accounts), "activeCount": activeCount,
+		"totalRemaining": totalRemaining, "totalUsed": totalUsed,
+		"totalGranted": totalGranted, "totalPending": totalPending,
+	}, nil
 }

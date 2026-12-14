@@ -398,14 +398,10 @@ html.dark .pill { border-color: oklch(1 0 0 / 10%); background: oklch(1 0 0 / 4%
 }
 @media (min-width: 640px) { .pagehead { flex-direction: row; align-items: flex-end; justify-content: space-between; } }
 .pagehead .tt { flex: none; margin: 0; font: var(--type-page); letter-spacing: 0; }
-.info-tip { position: relative; display: inline-flex; vertical-align: middle; flex: none; }
 .tooltip { border: 1px solid var(--border); border-radius: var(--popover-radius); background: var(--card); color: var(--foreground); box-shadow: var(--shadow-pop); font: var(--type-caption); }
 .tooltip-compact { padding: 6px 8px; border-radius: calc(var(--popover-radius) - 4px); white-space: nowrap; }
-.info-trigger { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted-fg); cursor: help; transition: var(--control-transition); }
-.info-trigger:hover, .info-trigger:focus-visible { background: var(--accent); color: var(--foreground); }
 .help-tooltip { display: none; position: absolute; z-index: 80; top: calc(100% + var(--popover-gap)); left: 0; width: max-content; max-width: min(var(--popover-max-width), calc(100vw - 2 * var(--popover-edge))); max-height: var(--popover-max-height); overflow: auto; margin: 0; padding: 10px 12px; line-height: 1.6; text-align: left; white-space: normal; }
-:is(.info-tip:hover > .help-tooltip:not([popover]), .info-tip:focus-within > .help-tooltip:not([popover]), .help-tooltip:popover-open) { display: block; animation: popover-in var(--popover-duration) var(--ease-out) var(--hint-delay) backwards; }
-.info-tip:focus-within > .help-tooltip { animation-delay: 0s; }
+.help-tooltip:popover-open { display: block; animation: popover-in var(--popover-duration) var(--ease-out) var(--hint-delay) backwards; }
 .help-tooltip:popover-open { position: fixed; inset: auto; }
 [data-side="top"] { --popover-enter-y: 4px; }
 [data-side="bottom"] { --popover-enter-y: -4px; }

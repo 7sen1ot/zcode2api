@@ -176,7 +176,7 @@ func (a *App) accountBusinessToken(ctx context.Context, account shared.M, reject
 		if current == nil || current["status"] == "disabled" || !a.sameLoginSession(account, current) {
 			return "", fmt.Errorf("账号登录已变化，请重试")
 		}
-		if flight.token != "" && a.accountTokens(current)["business_token"] != flight.token {
+		if flight.token != "" && a.accountTokens(current, "business_token")["business_token"] != flight.token {
 			return "", fmt.Errorf("业务凭据已更新，请重试")
 		}
 		if flight.token != "" && flight.token == rejected {

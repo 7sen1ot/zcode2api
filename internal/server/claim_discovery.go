@@ -39,7 +39,7 @@ func (a *App) discover(ctx context.Context, id string, dailyOnly, cachedOnly boo
 	accounts := []shared.M{}
 	for _, v := range rows {
 		r := shared.Obj(v)
-		if a.accountTokens(r)["zcode_jwt"] != "" {
+		if a.loginJWT(r) != "" {
 			accounts = append(accounts, r)
 		}
 	}
@@ -147,7 +147,7 @@ func dailyClaimCandidatesKey(id string) string {
 }
 
 func (a *App) dailyClaimCandidateScope(account shared.M) string {
-	identity := accountdata.JwtPayload(a.accountTokens(account)["zcode_jwt"])
+	identity := accountdata.JwtPayload(a.loginJWT(account))
 	return shared.JSONHash([]any{a.origin, shared.Str(account["id"]), account["customer_id"], account["device_mid"], identity["user_id"]})
 }
 

@@ -10,7 +10,7 @@ function settingsUpdateMarkup(mirror) {
   return `<div class="update-panel-body">
       <div class="settings-fields update-versions"><div><span id="update-current-label">当前版本</span><strong id="update-current">${esc(RUNTIME?.version || '—')}</strong></div><div id="update-latest-row" hidden><span id="update-latest-label">最新发行版本</span><strong id="update-latest">未检查</strong></div></div>
       <div class="settings-fields">
-        <label class="f" for="s-update-mirror"><span>GitHub 发行版镜像 ${infoTip('自定义镜像须填写 HTTPS 基址。HTTP 代理请在「设置 → 出站代理」配置。', 'GitHub 发行版镜像')}</span><select id="s-update-mirror">
+        <label class="f" for="s-update-mirror"><span>GitHub 发行版镜像</span><select id="s-update-mirror">
           <option value="">GitHub 原站</option>
           ${githubUpdateMirrors.map(url => `<option value="${url}" ${url === base ? 'selected' : ''}>${url}/</option>`).join('')}
           <option value="custom" ${custom ? 'selected' : ''}>自定义</option>

@@ -39,7 +39,6 @@ const fmtPlanRemaining = (ms) => {
 const ICONS = {
   check: '<path d="m5 12 4 4L19 6"/>',
   copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
-  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7h.01"/>',
   dashboard: '<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>',
   users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/>',
   gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8s1-5 4.5-5a2.5 2.5 0 0 1 0 5"/>',
@@ -526,7 +525,7 @@ function modal(title, contentEl, onClose, options = {}) {
   });
   enhanceSelects(contentEl);
   enhanceActionHints(contentEl);
-  (contentEl.querySelector('input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), button:not(:disabled):not(.info-trigger)') || box).focus();
+  (contentEl.querySelector('input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), button:not(:disabled)') || box).focus();
   return { close };
 }
 
@@ -552,10 +551,6 @@ function clippedText(value, className = '') {
 }
 
 let hintSequence = 0;
-function infoTip(text, label = '说明') {
-  const id = `hint-${++hintSequence}`;
-  return `<span class="info-tip"><button type="button" class="info-trigger" aria-label="${esc(label)}说明" aria-describedby="${id}">${icon('info', 14)}</button><span class="tooltip help-tooltip" id="${id}" role="tooltip">${esc(text)}</span></span>`;
-}
 
 let activeHint = null, activeHintTrigger = null, actionHint = null;
 function setActionHint(button, text) {
@@ -582,33 +577,29 @@ function closeHint() {
   activeHint = activeHintTrigger = null;
 }
 function showHint(trigger) {
-  const inline = trigger.matches('.info-trigger');
-  if (!inline && !trigger.dataset.tooltip) return;
-  if (!inline && !actionHint) {
+  if (!trigger.dataset.tooltip) return;
+  if (!actionHint) {
     actionHint = h(`<span class="tooltip help-tooltip action-tooltip" id="hint-${++hintSequence}" role="tooltip" hidden></span>`);
     document.body.append(actionHint);
   }
-  const tip = inline ? trigger.parentElement.querySelector('.help-tooltip') : actionHint;
-  if (!tip || (activeHint === tip && activeHintTrigger === trigger)) return;
-  if (inline && typeof tip.showPopover !== 'function') return;
+  const tip = actionHint;
+  if (activeHint === tip && activeHintTrigger === trigger) return;
   closeHint();
-  if (!inline) {
-    tip.textContent = trigger.dataset.tooltip; tip.hidden = false;
-    const ids = new Set((trigger.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
-    ids.add(tip.id); trigger.setAttribute('aria-describedby', [...ids].join(' '));
-  }
+  tip.textContent = trigger.dataset.tooltip; tip.hidden = false;
+  const ids = new Set((trigger.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
+  ids.add(tip.id); trigger.setAttribute('aria-describedby', [...ids].join(' '));
   tip.style.animationDelay = trigger.matches(':focus-visible') ? '0s' : '';
   if (typeof tip.showPopover === 'function') { tip.setAttribute('popover', 'manual'); tip.showPopover(); }
   else { tip.style.display = 'block'; tip.style.position = 'fixed'; }
   activeHint = tip; activeHintTrigger = trigger;
   positionFloatingPanel(tip, trigger);
 }
-const hintSelector = '.info-trigger, [data-tooltip]';
+const hintSelector = '[data-tooltip]';
 document.addEventListener('pointerover', e => { const trigger = e.target.closest(hintSelector); if (trigger && !trigger.contains(e.relatedTarget)) showHint(trigger); });
 document.addEventListener('focusin', e => { if (e.target.matches(hintSelector)) showHint(e.target); });
 document.addEventListener('pointerout', e => {
   const trigger = e.target.closest(hintSelector);
-  if (trigger && trigger === activeHintTrigger && !trigger.contains(e.relatedTarget) && !activeHint?.contains(e.relatedTarget) && !trigger.matches(':focus-visible') && !(trigger.matches('.info-trigger') && trigger === document.activeElement)) closeHint();
+  if (trigger && trigger === activeHintTrigger && !trigger.contains(e.relatedTarget) && !activeHint?.contains(e.relatedTarget) && !trigger.matches(':focus-visible')) closeHint();
 });
 document.addEventListener('focusout', e => { if (e.target === activeHintTrigger && !activeHint?.contains(e.relatedTarget)) closeHint(); });
 document.addEventListener('scroll', e => { if (activeHint && !activeHint.contains(e.target)) closeHint(); }, true);
@@ -681,7 +672,7 @@ function dashboardBalance({ totalRemaining, remainingByModel = {} }) {
   const models = Object.entries(remainingByModel).filter(([, amount]) => amount > 0);
   return `<div class="statcard dashboard-balance">
     <div class="balance-total">
-      <span class="t">剩余额度合计${models.length ? infoTip('共享额度会显示在各适用模型下，合计只计算一次。', '剩余额度') : ''}</span>
+      <span class="t">剩余额度合计</span>
       <div class="stat" title="${esc(fmtInt(totalRemaining))} Token">${fmtQuota(totalRemaining)}<small> Token</small></div>
     </div>
     ${models.length ? `<dl class="model-balances" aria-label="各模型剩余额度（Token）">
@@ -696,7 +687,12 @@ async function pageDashboard(main, read) {
   if (currentPage !== 'dashboard' || hours !== (window._dashboardHours || 'all')) return;
   const usage = d.usage_period || d.usage_total || {};
   const fp = JSON.stringify([d.summary, d.busy_24h, d.cache_24h, d.cache_trend_24h?.byHour, d.cache_trend_24h?.breakdown, usage, hours, Math.floor(Date.now() / 60000)]);
-  if (main.dataset.fp === fp) return;
+  const updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const timestamp = $('.updated-at', main);
+  if (main.dataset.fp === fp && timestamp) {
+    timestamp.textContent = updatedAt;
+    return;
+  }
   main.dataset.fp = fp;
   const cached = Number(d.cache_24h?.cached_tokens) || 0, cacheInput = Number(d.cache_24h?.input_tokens) || 0;
   const cacheRate = cacheInput > 0 ? (cached / cacheInput * 100).toFixed(1) + '%' : '—';
@@ -704,7 +700,7 @@ async function pageDashboard(main, read) {
   const input = Math.max(0, Number(usage.input_tokens) || 0), output = Math.max(0, Number(usage.output_tokens) || 0);
   const tokenTotal = input + output, inputPercent = tokenTotal ? input / tokenTotal * 100 : 0;
   main.innerHTML = `
-    ${pagehead('仪表盘', `<span class="updated-at">${icon('refresh', 13)}${new Date().toLocaleTimeString('zh-CN', { hour12: false })}</span>`)}
+    ${pagehead('仪表盘', `<span class="updated-at">${updatedAt}</span><button type="button" class="btn" id="dashboard-refresh">${icon('refresh', 14)}刷新</button>`)}
     <section class="dashboard-overview" aria-label="额度与账号池概览">
       <div class="quota-hero">
         <div class="dashboard-usage-heading"><span class="eyebrow">Token 用量</span><select id="dashboard-hours" class="round" aria-label="用量统计时间范围"><option value="all">全部时间</option><option value="24">近 24 小时</option><option value="168">近 7 天</option><option value="720">近 30 天</option></select></div>
@@ -727,6 +723,7 @@ async function pageDashboard(main, read) {
     <section id="dashboard-trend" class="combo-chart-card"></section>`;
 
   renderTokenCacheChart($('#dashboard-trend', main), d.cache_trend_24h);
+  $('#dashboard-refresh', main).addEventListener('click', event => buttonAction(event.currentTarget, () => render({ swap: true })));
   const range = $('#dashboard-hours', main);
   range.value = hours;
   range.addEventListener('change', () => {
@@ -909,7 +906,7 @@ function exportAccountsModal(accounts, filtered) {
 function importAccountsModal(groups) {
   const form = h(`<form class="dialog-form">
     <label class="dialog-field">账号文件<input class="account-transfer-file" type="file" name="file" accept=".json,application/json" required></label>
-    <div class="dialog-field"><div class="field-label"><label for="transfer-group">导入到分组</label>${infoTip('重复账号自动跳过。导入后使用本机代理设置，并重新检查凭据；已停用账号保持停用。', '账号导入')}</div><select id="transfer-group" name="group"><option value="">自动分配主力分组</option>${groups.map(group => `<option value="${esc(group.id)}">${esc(group.name)}</option>`).join('')}</select></div>
+    <div class="dialog-field"><div class="field-label"><label for="transfer-group">导入到分组</label></div><select id="transfer-group" name="group"><option value="">自动分配主力分组</option>${groups.map(group => `<option value="${esc(group.id)}">${esc(group.name)}</option>`).join('')}</select></div>
     <p class="dialog-error error" role="alert"></p>
     <div class="modal-actions"><button type="button" class="btn" data-cancel>取消</button><button type="submit" class="btn primary" disabled>${icon('import', 14)}导入账号</button></div>
   </form>`);
@@ -966,7 +963,7 @@ async function onAccountAction(e) {
   if (btn.dataset.act === 'detail') {
     const a = (window._accCache || []).find(item => item.id === id);
     if (!a) { toast('请刷新列表', 'err'); return; }
-    const form = h(`<div class="account-detail"><dl><div><dt>账号名称</dt><dd>${esc(a.platform_name || '未获取官方名称')}</dd></div><div><dt>备注</dt><dd>${esc(a.label)}</dd></div><div><dt>登录渠道</dt><dd>${esc(loginProviderLabel(a.login_provider || a.family))}</dd></div><div><dt>ZCode ID</dt><dd>${esc(a.customer_id || '未获取')}${a.customer_id ? `<button type="button" class="text-action" data-act="copy" data-id="${esc(a.customer_id)}">复制</button>` : ''}</dd></div>${a.business_customer_id ? `<div><dt>业务账号 ID</dt><dd>${esc(a.business_customer_id)}</dd></div>` : ''}<div><dt>状态</dt><dd>${esc(ACC_STATUS[a.status] || a.status)}</dd></div>${a.zcode_jwt_expires_at ? `<div><dt>登录有效期 ${infoTip('主登录到期后需重新授权。业务 token 更新不会延长此有效期。', '登录有效期')}</dt><dd>${esc(fmtTime(a.zcode_jwt_expires_at))}</dd></div>` : ''}${a.has_web_jwt ? `<div><dt>网页会话到期</dt><dd>${esc(fmtTime(a.web_cookie_expires_at))}</dd></div>` : ''}<div><dt>最近额度卡到期</dt><dd>${esc(fmtTime(a.card_expires_at))}</dd></div></dl>${a.last_error ? `<p class="inline-notice error">${esc(a.last_error)}</p>` : ''}<section class="account-detail-quota"><h3>模型额度明细</h3>${accountQuotaMarkup(a)}</section></div>`);
+    const form = h(`<div class="account-detail"><dl><div><dt>账号名称</dt><dd>${esc(a.platform_name || '未获取官方名称')}</dd></div><div><dt>备注</dt><dd>${esc(a.label)}</dd></div><div><dt>登录渠道</dt><dd>${esc(loginProviderLabel(a.login_provider || a.family))}</dd></div><div><dt>ZCode ID</dt><dd>${esc(a.customer_id || '未获取')}${a.customer_id ? `<button type="button" class="text-action" data-act="copy" data-id="${esc(a.customer_id)}">复制</button>` : ''}</dd></div>${a.business_customer_id ? `<div><dt>业务账号 ID</dt><dd>${esc(a.business_customer_id)}</dd></div>` : ''}<div><dt>状态</dt><dd>${esc(ACC_STATUS[a.status] || a.status)}</dd></div>${a.zcode_jwt_expires_at ? `<div><dt>登录有效期</dt><dd>${esc(fmtTime(a.zcode_jwt_expires_at))}</dd></div>` : ''}${a.has_web_jwt ? `<div><dt>网页会话到期</dt><dd>${esc(fmtTime(a.web_cookie_expires_at))}</dd></div>` : ''}<div><dt>最近额度卡到期</dt><dd>${esc(fmtTime(a.card_expires_at))}</dd></div></dl>${a.last_error ? `<p class="inline-notice error">${esc(a.last_error)}</p>` : ''}<section class="account-detail-quota"><h3>模型额度明细</h3>${accountQuotaMarkup(a)}</section></div>`);
     const details = form.querySelector('.quota-details'); if (details) details.open = true;
     form.addEventListener('click', onAccountAction);
     modal('账号详情', form);
@@ -1022,7 +1019,7 @@ function addAccountModal(target = null) {
   const form = h(`<div class="account-import">
     <section class="import-option">
       <div class="client-import-heading">
-        <div class="section-heading"><h2>从客户端导入</h2>${infoTip('读取运行服务的机器上的 ZCode 登录账号。请使用登录客户端的同一系统用户运行服务；重复导入会更新该账号凭据，停用状态保持不变。', '客户端导入')}</div>
+        <div class="section-heading"><h2>从客户端导入</h2></div>
         <button type="button" class="btn primary" id="i-local">${icon('import', 14)}读取并导入</button>
       </div>
       <details class="client-import-path disclosure">
@@ -1076,7 +1073,7 @@ function addAccountModal(target = null) {
         const title = saved + (r.verified ? '，验证通过' : r.status === 'disabled' ? '，保持停用' : '，' + (ACC_STATUS[r.status] || '待验证'));
         const reason = r.status === 'needs_relogin' ? '客户端登录已失效，请在下方重新授权。' : r.reason || '暂时无法完成验证，可在账号列表重试。';
         result.innerHTML = `<div class="client-import-result ${r.verified ? 'ok' : 'warn'}">
-          <strong>${icon(r.verified ? 'shield' : 'info', 16)}${esc(title)}</strong>
+          <strong>${r.verified ? icon('shield', 16) : ''}${esc(title)}</strong>
           ${!r.verified && r.status !== 'disabled' ? `<p>${esc(reason)}</p>` : ''}
           <div class="row"><button type="button" class="btn" data-local-view>查看账号</button><button type="button" class="btn primary" data-local-done>完成</button></div>
         </div>`;
@@ -1436,7 +1433,7 @@ function openKeyForm(groups, key) {
       <label class="dialog-field">密钥名称<input name="name" value="${esc(values.name)}" maxlength="80" placeholder="例如：Claude Code" required></label>
       <label class="dialog-field">配额（Token）<input name="quota_limit" inputmode="numeric" value="${esc(values.quota_limit)}" placeholder="留空不限"></label>
       <div class="dialog-field key-field-wide">
-        <div class="field-label"><label for="key-chain-mode">分组链</label>${infoTip('指定分组时按列表从上到下尝试，跳过停用的分组。指定列表为空时，这把密钥无分组可用。', '分组链')}</div>
+        <div class="field-label"><label for="key-chain-mode">分组链</label></div>
         <select id="key-chain-mode" name="chain_mode"><option value="default">使用默认链</option><option value="custom">指定分组与顺序</option></select>
         <div class="key-chain-custom" data-chain-custom hidden>
           <ol class="key-chain-list" aria-label="分组调度顺序"></ol>
@@ -1536,7 +1533,7 @@ async function pageKeys(main, read) {
   main.innerHTML = `
   ${pagehead('API 密钥',
     `<button class="btn primary" id="add-key">${icon('plus', 14)}新建密钥</button>`)}
-  <div class="gateway-integration"><div class="copy-field"><code>http://127.0.0.1:${RUNTIME?.gateway_port || 6780}/v1</code><button type="button" class="btn" id="copy-gw" aria-label="复制网关地址" title="复制网关地址">${icon('copy', 15)}复制</button></div>${infoTip('使用 Authorization: Bearer <密钥>。OpenAI 请求路径为 /v1/chat/completions，Anthropic 为 /v1/messages。', '网关接入')}</div>
+  <div class="gateway-integration"><div class="copy-field"><code>http://127.0.0.1:${RUNTIME?.gateway_port || 6780}/v1</code><button type="button" class="btn" id="copy-gw" aria-label="复制网关地址" title="复制网关地址">${icon('copy', 15)}复制</button></div></div>
   <section style="animation-delay:50ms"><div id="key-table" class="fade-up"></div></section>`;
   $('#key-table').innerHTML = keys.length ? `<div class="tablecard" tabindex="0" role="region" aria-label="API 密钥列表"><table>
     <tr><th>名称</th><th>尾号</th><th class="align-right">配额</th><th class="align-right">已用</th><th>分组链</th><th>默认档位</th><th>白名单</th><th>状态</th><th class="align-right">操作</th></tr>
@@ -1828,12 +1825,11 @@ async function boot() {
   if (window._refreshTimer) clearInterval(window._refreshTimer);
   window._refreshTimer = setInterval(() => {
     if (session !== TOKEN || document.hidden || $('#app-view').classList.contains('hidden')) return;
-    const period = currentPage === 'logs' ? Z2ALogs.refreshInterval : ['dashboard', 'accounts'].includes(currentPage) ? 5000 : 0;
-    if (!period || Date.now() - lastRefreshAt < period) return;
+    if (!['dashboard', 'accounts', 'logs', 'usage'].includes(currentPage) || Date.now() - lastRefreshAt < PAGE_REFRESH_INTERVAL_MS) return;
     const main = $('#main');
     if (document.querySelector('.modal-bg') || main.dataset.loading === '1' || openSelection) return;
     if (currentPage === 'accounts' && (main.contains(document.activeElement) || main.querySelector('details[open]'))) return;
-    if (currentPage === 'dashboard' && (main.querySelector('.combo-chart-card:hover') || main.contains(document.activeElement) || activeHint)) return;
+    if (['dashboard', 'usage'].includes(currentPage) && (main.querySelector('.combo-chart-card:hover') || main.contains(document.activeElement) || activeHint)) return;
     if (currentPage === 'logs' && (!Z2ALogs.canAutoRefresh(main) || activeHint)) return;
     render({ swap: true, live: currentPage === 'logs' }).catch(() => {});
   }, 1000);
