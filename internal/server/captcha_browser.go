@@ -17,7 +17,6 @@ import (
 	"zcode2api/internal/platform"
 	routing "zcode2api/internal/proxy"
 	"zcode2api/internal/shared"
-	"zcode2api/internal/storage"
 )
 
 const claimBrowserWarmup = 3 * time.Minute
@@ -331,19 +330,15 @@ func (a *App) prepareScheduledClaimBrowser(parent context.Context, due time.Time
 	defer release()
 	ctx = context.WithValue(ctx, claimBrowserContextKey{}, &a.scheduledClaimBrowser)
 	a.claimBrowserWindow(due.Add(dailyClaimRecoveryWindow))
-	accounts, err := storage.Query(a.db, "SELECT * FROM accounts WHERE status IN ('active','unverified','cooldown') ORDER BY created_at,id")
+	accounts, err := a.claimBatchAccounts(ctx)
 	if err != nil {
 		return err
 	}
 	options := shared.Obj(a.configValue("http", "captcha"))
-	for _, value := range accounts {
+	for account := range accounts {
 		// Leave enough time to prepare without canceling the browser at claim time.
 		if ctx.Err() != nil || !a.scheduledClaimEnabled(due) || time.Until(due) <= shared.Ms(shared.Fallback(options["timeout_ms"], 30000))+5*time.Second {
 			break
-		}
-		account := shared.Obj(value)
-		if a.loginJWT(account) == "" {
-			continue
 		}
 		return a.prepareClaimBrowser(claimBatchAccountProxyContext(ctx, 0), options, account)
 	}

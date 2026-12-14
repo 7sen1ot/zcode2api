@@ -347,11 +347,7 @@ func countsAsNewClaim(result shared.M) bool {
 	return shared.Truth(result["ok"]) && !shared.Truth(result["external_claim"])
 }
 
-func (a *App) claimBatchAccounts(ctx context.Context) ([]any, error) {
-	return a.queryRows(ctx, "SELECT * FROM accounts WHERE status IN ('active','unverified','cooldown') ORDER BY created_at,id")
-}
-
-func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time) (result shared.M, err error) {
+func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time) (shared.M, error) {
 	if !a.claimBatchMu.TryLock() {
 		return shared.M{"checked": 0, "claimed": 0, "results": []any{}, "in_progress": true}, nil
 	}
@@ -365,15 +361,11 @@ func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time
 	}
 	checked, claimed := 0, 0
 	results := []any{}
-	for _, v := range accounts {
+	for r := range accounts {
 		if ctx.Err() != nil {
 			break
 		}
-		r := shared.Obj(v)
 		id := shared.Str(r["id"])
-		if a.loginJWT(r) == "" {
-			continue
-		}
 		checked++
 		p, e := a.preview(ctx, r, false)
 		if e != nil {
@@ -385,20 +377,23 @@ func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time
 		}
 		for _, v := range shared.Arr(p["plans"]) {
 			plan := shared.Str(shared.Obj(v)["plan_id"])
+			entry := shared.M{"account": id, "plan_id": plan}
 			if dry {
-				results = append(results, shared.M{"account": id, "plan_id": plan, "would_claim": true})
+				entry["would_claim"] = true
+				results = append(results, entry)
 				continue
 			}
 			res, e := a.claim(ctx, id, plan, "auto", nil)
+			// Preserve confirmation and retry fields alongside the batch error.
+			entry = shared.Merge(res, entry)
+			results = append(results, entry)
 			if e != nil {
-				// Preserve confirmation and retry fields alongside the batch error.
-				results = append(results, shared.Merge(res, shared.M{"account": id, "plan_id": plan, "error": e.Error()}))
+				entry["error"] = e.Error()
 				break
 			}
 			if countsAsNewClaim(res) {
 				claimed++
 			}
-			results = append(results, shared.Merge(res, shared.M{"account": id, "plan_id": plan}))
 			if !shared.Truth(res["ok"]) && (shared.Truth(res["requires_verification"]) || res["failure_kind"] == "account_risk" || res["failure_kind"] == "auth" || res["failure_kind"] == "network" || res["failure_kind"] == "rate_limit") {
 				break
 			}

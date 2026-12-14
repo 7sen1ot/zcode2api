@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +24,27 @@ const dailyClaimCandidateTTL = 10 * time.Minute
 
 const dailyClaimCandidateRecoveryVersion = 3
 
+// Browser warmup only needs the first eligible account. Decrypt credentials
+// as rows are consumed so it can stop without reading every login.
+func (a *App) claimAccountsWithLogin(rows []any) iter.Seq[shared.M] {
+	return func(yield func(shared.M) bool) {
+		for _, row := range rows {
+			account := shared.Obj(row)
+			if a.loginJWT(account) != "" && !yield(account) {
+				return
+			}
+		}
+	}
+}
+
+func (a *App) claimBatchAccounts(ctx context.Context) (iter.Seq[shared.M], error) {
+	rows, err := a.queryRows(ctx, "SELECT * FROM accounts WHERE status IN ('active','unverified','cooldown') ORDER BY created_at,id")
+	if err != nil {
+		return nil, err
+	}
+	return a.claimAccountsWithLogin(rows), nil
+}
+
 func (a *App) discover(ctx context.Context, id string, dailyOnly, cachedOnly bool) (shared.M, error) {
 	ctx = context.WithValue(ctx, manualClaimContextKey{}, true)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -36,13 +59,7 @@ func (a *App) discover(ctx context.Context, id string, dailyOnly, cachedOnly boo
 	if err != nil {
 		return nil, fmt.Errorf("账号清单查询失败: %w", err)
 	}
-	accounts := []shared.M{}
-	for _, v := range rows {
-		r := shared.Obj(v)
-		if a.loginJWT(r) != "" {
-			accounts = append(accounts, r)
-		}
-	}
+	accounts := slices.Collect(a.claimAccountsWithLogin(rows))
 	previews := make([]any, len(accounts))
 	shared.ParallelFor(len(accounts), settings.AccountOperationConcurrency, func(index int) {
 		// Keep account order and explicit errors for canceled or timed-out rows.
@@ -336,21 +353,30 @@ func (a *App) preview(ctx context.Context, r shared.M, dailyOnly bool) (shared.M
 	return out, nil
 }
 
-func (a *App) billingPreview(ctx context.Context, r shared.M) (shared.M, error) {
+func (a *App) claimPreviewData(ctx context.Context, r shared.M, path, failureMessage string) (shared.M, error) {
 	id := shared.Str(r["id"])
 	token, e := a.currentLoginJWT(ctx, id)
 	if e != nil {
 		return nil, e
 	}
-	res, e := a.api(ctx, r, "GET", "/api/v1/zcode-plan/billing/preview?app_version="+a.zcodeVersion()+"&platform="+url.QueryEscape(clientPlatformID()), token, nil, shared.M{"X-Device-Mid": r["device_mid"]}, a.jar(id))
+	res, e := a.api(ctx, r, "GET", path, token, nil, shared.M{"X-Device-Mid": r["device_mid"]}, a.jar(id))
 	if e != nil {
 		return nil, e
 	}
 	if !res.OK || !shared.CodeIs(res.JSON["code"], 0) {
-		return nil, fault.ApiFailure(res, "preview 失败")
+		return nil, fault.ApiFailure(res, failureMessage)
 	}
-	d, ok := res.JSON["data"].(map[string]any)
-	if !ok || d == nil {
+	data, _ := res.JSON["data"].(map[string]any)
+	return data, nil
+}
+
+func (a *App) billingPreview(ctx context.Context, r shared.M) (shared.M, error) {
+	path := "/api/v1/zcode-plan/billing/preview?app_version=" + a.zcodeVersion() + "&platform=" + url.QueryEscape(clientPlatformID())
+	d, err := a.claimPreviewData(ctx, r, path, "preview 失败")
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
 		return nil, fmt.Errorf("preview 响应缺少 data，无法确认可领取清单")
 	}
 	if d["plans"] != nil {
@@ -362,19 +388,11 @@ func (a *App) billingPreview(ctx context.Context, r shared.M) (shared.M, error) 
 }
 
 func (a *App) marketingPreview(ctx context.Context, r shared.M) (shared.M, error) {
-	id := shared.Str(r["id"])
-	token, e := a.currentLoginJWT(ctx, id)
-	if e != nil {
-		return nil, e
+	data, err := a.claimPreviewData(ctx, r, "/api/v1/marketing/touch", "活动卡查询失败")
+	if err != nil {
+		return nil, err
 	}
-	res, e := a.api(ctx, r, "GET", "/api/v1/marketing/touch", token, nil, shared.M{"X-Device-Mid": r["device_mid"]}, a.jar(id))
-	if e != nil {
-		return nil, e
-	}
-	if !res.OK || !shared.CodeIs(res.JSON["code"], 0) {
-		return nil, fault.ApiFailure(res, "活动卡查询失败")
-	}
-	deliveries, ok := shared.Obj(res.JSON["data"])["deliveries"].([]any)
+	deliveries, ok := data["deliveries"].([]any)
 	if !ok {
 		return nil, fmt.Errorf("活动卡响应缺少 deliveries 清单或格式无效")
 	}
