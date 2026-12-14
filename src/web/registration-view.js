@@ -25,7 +25,7 @@ const Z2ARegistration = (() => {
           <div class="dialog-grid">
             <label class="dialog-field registration-wide">Python 路径<input name="python_path" type="text" autocomplete="off" spellcheck="false" placeholder="留空自动查找"></label>
             <label class="dialog-field registration-wide">注册配置文件<input name="env_path" type="text" autocomplete="off" spellcheck="false" placeholder="默认读取数据目录下 registration/.env"></label>
-            <p class="dialog-intro registration-wide">路径指向运行服务的机器。邮箱与代理服务商的凭据从注册配置读取；浏览器复用设置页的 Playwright 配置，所需 Python 客户端会在首次注册前自动准备。</p>
+            <p class="dialog-intro registration-wide">路径指向运行服务的机器。邮箱和代理凭据从注册配置读取。注册和领卡都使用 Playwright 无头模式，共用设置页的浏览器配置。首次注册前会自动准备 Python 客户端。</p>
             <label class="dialog-field">最多尝试次数<input name="max_attempts" type="number" min="1" max="3000" step="1" placeholder="自动计算"></label>
             <label class="dialog-field">启动间隔（秒）<input name="stagger_sec" type="number" min="0" max="60" step="1" value="3" required></label>
             <label class="dialog-field">单次超时（秒）<input name="timeout_sec" type="number" min="30" max="900" step="1" value="300" required></label>

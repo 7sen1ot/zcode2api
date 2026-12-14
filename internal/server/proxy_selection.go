@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -386,17 +387,10 @@ func (a *App) restoreProxyState() error {
 func (a *App) forgetProxyClients(addresses []routing.ProxyEndpoint) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if addresses == nil {
-		for key, client := range a.clients {
+	for key, client := range a.clients {
+		if addresses == nil || slices.ContainsFunc(addresses, func(endpoint routing.ProxyEndpoint) bool { return endpoint.URL == key.proxy }) {
 			client.CloseIdleConnections()
 			delete(a.clients, key)
-		}
-		return
-	}
-	for _, endpoint := range addresses {
-		if client := a.clients[endpoint.URL]; client != nil {
-			client.CloseIdleConnections()
-			delete(a.clients, endpoint.URL)
 		}
 	}
 }

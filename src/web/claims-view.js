@@ -376,7 +376,7 @@ function pageClaims(main) {
   const pageSize = 8;
   main.innerHTML = `${pagehead('领卡中心', '<button type="button" class="btn" id="claims-refresh">' + icon('refresh', 14) + '刷新</button>')}
     <section class="daily-claim-card fade-up" aria-labelledby="daily-claim-title">
-      <header class="daily-claim-header"><div class="daily-claim-title"><span class="daily-claim-icon">${icon('gift', 22)}</span><h2 id="daily-claim-title">每日免费 Token</h2></div><div class="daily-claim-actions"><div class="daily-claim-schedule"><span class="time-field control-compact" id="claims-time-field"><input id="claims-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5" value="19:02" disabled aria-label="每日浏览器定时领取时间（北京时间）"><button type="button" class="time-field-trigger" id="claims-time-trigger" aria-label="选择定时领取时间" aria-expanded="false" aria-haspopup="dialog" aria-controls="claims-time-pop" disabled>${icon('timer', 13)}</button><span class="time-field-pop control-compact" id="claims-time-pop" hidden role="dialog" aria-label="选择定时领取时间"><span class="time-field-col" data-unit="hour" role="group" aria-label="小时"></span><span class="time-field-col" data-unit="minute" role="group" aria-label="分钟"></span></span></span><label for="claims-schedule">定时领取（北京时间）<input id="claims-schedule" type="checkbox" role="switch" disabled></label><span id="claims-schedule-info">${infoTip('服务需保持运行，浏览器依赖在「设置 → 上游安全验证」配置。', '定时领取')}</span></div><button type="button" class="btn" id="claims-stop" hidden>停止剩余领取</button><button type="button" class="btn primary" id="claims-all" disabled>全部领取</button></div></header>
+      <header class="daily-claim-header"><div class="daily-claim-title"><span class="daily-claim-icon">${icon('gift', 22)}</span><h2 id="daily-claim-title">每日免费 Token</h2></div><div class="daily-claim-actions"><div class="daily-claim-schedule"><span class="time-field control-compact" id="claims-time-field"><input id="claims-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5" value="19:02" disabled aria-label="每日定时领取时间（北京时间）"><button type="button" class="time-field-trigger" id="claims-time-trigger" aria-label="选择定时领取时间" aria-expanded="false" aria-haspopup="dialog" aria-controls="claims-time-pop" disabled>${icon('timer', 13)}</button><span class="time-field-pop control-compact" id="claims-time-pop" hidden role="dialog" aria-label="选择定时领取时间"><span class="time-field-col" data-unit="hour" role="group" aria-label="小时"></span><span class="time-field-col" data-unit="minute" role="group" aria-label="分钟"></span></span></span><label for="claims-schedule">定时领取（北京时间）<input id="claims-schedule" type="checkbox" role="switch" disabled></label><span id="claims-schedule-info">${infoTip('定时领取使用服务端无头浏览器。请保持服务运行，并在「设置 → 上游安全验证」配置浏览器。', '定时领取')}</span></div><button type="button" class="btn" id="claims-stop" hidden>停止剩余领取</button><button type="button" class="btn primary" id="claims-all" disabled>全部领取</button></div></header>
       <div id="claims-content" class="daily-claim-list" aria-busy="true"><div class="skeleton-block"></div></div>
       <footer class="daily-claim-footer"><span id="claims-update" class="result-count" aria-live="polite">正在查询…</span><span id="claims-summary" class="result-count" role="status"></span><div class="daily-claim-footer-end"><div id="claims-notice"></div><nav class="pager" id="claims-pages" aria-label="可领取账号分页" hidden></nav></div></footer>
     </section>`;
@@ -440,11 +440,11 @@ function pageClaims(main) {
     const time = schedule?.time || '19:02';
     $('#claims-time', main).value = time;
     timeField.highlight();
-    const details = ['服务端执行定时领取，关闭网页后仍会运行。浏览器依赖在「设置 → 上游安全验证」配置。'];
+    const details = ['定时领取使用服务端无头浏览器，关闭网页后仍会运行。浏览器依赖在「设置 → 上游安全验证」配置。'];
     if (schedule?.browser_window) {
       const window = schedule.browser_window;
       const clock = value => new Date(value).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit' });
-      details.push(`浏览器窗口：${clock(window.start_at)}–${clock(window.end_at)}，任务完成后提前退出。`);
+      details.push(`无头浏览器运行时段为 ${clock(window.start_at)}–${clock(window.end_at)}，任务完成后提前退出。`);
     }
     if (scheduleError) details.push('设置读取失败：' + scheduleError);
     if (schedule?.next_run_at) details.push('下次执行：' + new Date(schedule.next_run_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '。');

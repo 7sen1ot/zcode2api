@@ -31,8 +31,7 @@ process.stdout.write(JSON.stringify(result));
 `
 
 func (a *App) cachedCaptchaRuntimeStatus(parent context.Context, options shared.M) shared.M {
-	key := shared.JSON([]any{options["node_path"], options["playwright_path"], options["browser_path"], options["browser_backend"], options["browser_headless"], options["browser_display"]})
-	return a.captchaRuntimeCache.load(key, func() (shared.M, bool) {
+	return a.captchaRuntimeCache.load(browserRuntimeKey(options), func() (shared.M, bool) {
 		result := a.captchaRuntimeStatus(parent, options)
 		node := shared.Obj(result["node"])
 		// Canceled or failed probe processes must remain retryable.
@@ -81,14 +80,17 @@ func (a *App) captchaRuntimeStatus(parent context.Context, options shared.M) sha
 		return result
 	}
 	node["available"], node["message"] = true, "可用"
-	result["playwright"], result["browser"] = probe["playwright"], probe["browser"]
-	shared.CopyFields(result, probe, "browser_ready", "browser_backend", "browser_headless", "native_browser", "display")
-	result["install_available"] = shared.Truth(shared.Obj(probe["playwright"])["available"]) || captchaNPM(binary) != ""
-	if shared.Str(options["playwright_path"]) != "" && !shared.Truth(shared.Obj(probe["playwright"])["available"]) {
-		result["install_available"] = false
-	} else if !shared.Truth(result["install_available"]) {
-		shared.Obj(result["playwright"])["message"] = "未找到 Playwright 和 npm，请指定已有 Playwright 依赖目录或配置完整 Node.js"
+	driver, browser := shared.Obj(probe["playwright"]), shared.Obj(probe["browser"])
+	result["playwright"], result["browser"] = driver, browser
+	shared.CopyFields(result, probe, "browser_ready", "browser_backend", "browser_headless")
+	// An invalid explicit path must be corrected before installing managed dependencies.
+	driverReady := shared.Truth(driver["available"])
+	canInstallDriver := !driverReady && shared.Str(options["playwright_path"]) == ""
+	if canInstallDriver && captchaNPM(binary) == "" {
+		canInstallDriver = false
+		driver["message"] = "未找到 Playwright 和 npm，请指定已有 Playwright 依赖目录或配置完整 Node.js"
 	}
+	result["install_available"] = (driverReady || canInstallDriver) && (shared.Truth(browser["installed"]) || shared.Str(options["browser_path"]) == "")
 	result["browser_cache"] = parameters["browser_cache"]
 	result["ready"] = shared.Truth(result["browser_ready"])
 	return result
@@ -165,16 +167,12 @@ func (a *App) installClaimBrowser(parent context.Context, options shared.M, down
 	}
 	// Recheck after installing the driver; its existing browser cache may suffice.
 	if downloadBrowser && !shared.Truth(shared.Obj(status["browser"])["installed"]) {
-		args := []string{filepath.Join(shared.Str(driver["path"]), "cli.js"), "install", "chromium"}
-		if status["browser_backend"] == "playwright" && shared.Truth(status["browser_headless"]) {
-			args = append(args, "--only-shell")
-		}
-		if err := run(args...); err != nil {
-			return nil, fmt.Errorf("Chromium 安装失败，请检查网络、磁盘空间与系统运行依赖：%w", err)
+		if err := run(filepath.Join(shared.Str(driver["path"]), "cli.js"), "install", "chromium", "--only-shell"); err != nil {
+			return nil, fmt.Errorf("Chromium 无头浏览器安装失败，请检查网络、磁盘空间与系统运行依赖：%w", err)
 		}
 		status = a.captchaRuntimeStatus(ctx, options)
 		if !shared.Truth(shared.Obj(status["browser"])["installed"]) {
-			return nil, fmt.Errorf("下载完成后未找到 Chromium，请重新检测运行时")
+			return nil, fmt.Errorf("下载完成后未找到 Chromium 无头浏览器，请重新检测运行时")
 		}
 	}
 	return status, nil

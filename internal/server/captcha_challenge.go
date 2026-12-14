@@ -126,7 +126,7 @@ func (a *App) mintCaptchaTicket(ctx context.Context, options, scene shared.M, sc
 			return
 		}
 		failure.Detail = fault.FailureDetail(failure)
-		for from, to := range map[string]string{"stage": "sdk_stage", "code": "sdk_code", "sdk_error_code": "sdk_error_code", "browser_launch_reason": "browser_launch_reason", "fallback_code": "fallback_code"} {
+		for from, to := range map[string]string{"stage": "sdk_stage", "code": "sdk_code", "sdk_error_code": "sdk_error_code", "browser_launch_reason": "browser_launch_reason"} {
 			if value := shared.Str(result[from]); value != "" {
 				failure.Detail[to] = fault.BoundedFailureText(value)
 			}
@@ -152,10 +152,8 @@ func (a *App) mintCaptchaTicket(ctx context.Context, options, scene shared.M, sc
 		if code := shared.Str(result["verify_code"]); code != "" {
 			diagnostic["verify_code"] = code
 		}
-		if result["runtime"] == "native_browser" {
-			diagnostic["runtime"] = "native_browser"
-		}
-		shared.CopyFields(diagnostic, result, "sdk_error_code", "sdk_load_ms", "sdk_init_ms", "sdk_ready_wait_ms", "sdk_prepared_age_ms", "sdk_verify_ms", "request_id", "browser_version", "browser_visibility", "session_reused", "browser_backend", "browser_headless", "browser_path", "browser_display", "browser_webdriver", "browser_origin", "browser_launch_reason", "fallback_code", "slider_attempts", "slider_distance")
+		copyCaptchaMeasurements(diagnostic, result)
+		shared.CopyFields(diagnostic, result, "browser_path")
 	}
 	if ctx.Err() != nil {
 		return captchaTicket{}, &fault.Failure{Kind: "server", Code: "captcha_timeout", Message: "SDK 验证已取消或超时"}
@@ -165,7 +163,7 @@ func (a *App) mintCaptchaTicket(ctx context.Context, options, scene shared.M, sc
 	}
 	if !shared.Truth(result["ok"]) {
 		switch shared.Str(result["code"]) {
-		case "captcha_playwright_missing", "captcha_browser_missing", "captcha_browser_launch_failed", "captcha_display_unavailable", "captcha_native_unsupported":
+		case "captcha_playwright_missing", "captcha_browser_missing", "captcha_browser_launch_failed":
 			return captchaTicket{}, &fault.Failure{Kind: "server", Code: shared.Str(result["code"]), Message: fault.ConciseFailureMessage(&fault.Failure{Code: shared.Str(result["code"])})}
 		case "captcha_timeout":
 			return captchaTicket{}, &fault.Failure{Kind: "server", Code: "captcha_timeout", Message: "上游安全验证超时或需要人工交互"}

@@ -41,7 +41,7 @@ type App struct {
 	waiters               []*accountWaiter
 	sticky                stickyAccounts
 	responses             responseStore
-	clients               map[string]*http.Client
+	clients               map[upstreamClientKey]*http.Client
 	jars                  map[string]*diskJar
 	claimLocks            map[string]bool
 	claimBatchMu          sync.Mutex
@@ -116,7 +116,7 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 		cancel:                cancel,
 		origin:                "https://zcode.z.ai",
 		states:                make(map[string]*accountState),
-		clients:               make(map[string]*http.Client),
+		clients:               make(map[upstreamClientKey]*http.Client),
 		jars:                  make(map[string]*diskJar),
 		claimLocks:            make(map[string]bool),
 		claimPreviewSlots:     make(chan struct{}, settings.AccountOperationConcurrency),

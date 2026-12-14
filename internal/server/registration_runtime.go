@@ -32,9 +32,6 @@ type registrationAttempt struct {
 // page. Python supplies only the matching client; Node owns the browser server.
 func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOptions) error {
 	options := shared.Obj(a.configValue("http", "captcha"))
-	if headless, explicit := o.Environment["ZAI_HEADLESS"]; explicit {
-		options["browser_headless"] = headless == "1"
-	}
 	status := a.captchaRuntimeStatus(ctx, options)
 	if !shared.Truth(shared.Obj(status["node"])["available"]) {
 		return fmt.Errorf("请先在设置页配置可用的 Node.js 运行时")
@@ -44,7 +41,7 @@ func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOpt
 		return fmt.Errorf("设置页的 Playwright 不可用，请在设置页修正依赖目录或安装浏览器运行时")
 	}
 	if !shared.Truth(status["browser_ready"]) {
-		return fmt.Errorf("设置页的浏览器运行时尚未就绪，请检查浏览器路径与显示配置")
+		return fmt.Errorf("请在设置页检查浏览器路径或安装 Chromium 无头浏览器")
 	}
 	helper, err := a.browserHelper()
 	if err != nil {
@@ -63,11 +60,6 @@ func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOpt
 	o.Browser["browser_helper"], err = filepath.Abs(helper)
 	if err != nil {
 		return err
-	}
-	if shared.Truth(status["browser_headless"]) {
-		o.Environment["ZAI_HEADLESS"] = "1"
-	} else {
-		o.Environment["ZAI_HEADLESS"] = "0"
 	}
 	version := shared.Str(driver["version"])
 	packages := filepath.Join(o.Data, "python-clients", shared.Hash(o.Python + ":" + version)[:16])

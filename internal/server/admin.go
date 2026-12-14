@@ -317,21 +317,14 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		install := r.Method == "POST"
 		downloadBrowser, valid := b["install_browser"].(bool)
 		if install && !valid {
-			return adminError(400, "须明确选择是否安装 Chromium")
+			return adminError(400, "须明确选择是否安装 Chromium 无头浏览器")
 		}
 		options := shared.Obj(a.configValue("http", "captcha"))
-		for _, key := range []string{"node_path", "playwright_path", "browser_path", "browser_backend", "browser_headless", "browser_display"} {
+		query := r.URL.Query()
+		for _, key := range []string{"node_path", "playwright_path", "browser_path"} {
 			value, present := b[key]
 			if !install {
-				present = r.URL.Query().Has(key)
-				text := r.URL.Query().Get(key)
-				value = text
-				if present && key == "browser_headless" {
-					if text != "true" && text != "false" {
-						return adminError(400, "browser_headless 必须为 true 或 false")
-					}
-					value = text == "true"
-				}
+				value, present = query.Get(key), query.Has(key)
 			}
 			if present {
 				if len(shared.Str(value)) > 4096 || captchasdk.ValidateCaptchaOptions(shared.M{key: value}) != nil {

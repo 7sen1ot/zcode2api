@@ -8,9 +8,6 @@ var CaptchaRuntime []byte
 //go:embed runtime/captcha_browser.cjs
 var CaptchaBrowserRuntime []byte
 
-//go:embed runtime/captcha_native.cjs
-var CaptchaNativeRuntime []byte
-
 //go:embed runtime/captcha_slider.cjs
 var CaptchaSliderRuntime []byte
 

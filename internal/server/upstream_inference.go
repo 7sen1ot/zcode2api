@@ -181,7 +181,17 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		}
 		if res != nil && !failure.LocalOnly {
 			failure.Detail["http_status"] = res.StatusCode
-			failure.Detail["response_headers"] = fault.FailureResponseHeaders(res.Header, requestSecrets...)
+			headers := fault.FailureResponseHeaders(res.Header, requestSecrets...)
+			failure.Detail["response_headers"] = headers
+			if id := shared.First(headers["X-Request-Id"], headers["Request-Id"]); id != nil {
+				failure.Detail["request_id"] = id
+			}
+			if id := headers["X-Query-Id"]; id != nil {
+				failure.Detail["query_id"] = id
+			}
+			if step.TraceID != "" {
+				failure.Detail["trace_id"] = step.TraceID
+			}
 		}
 		if len(usage) > 0 {
 			// Preserve reported usage without filling in missing counters.
@@ -235,7 +245,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	}
 	defer func() { a.prepareProxyFailover(ctx, failure) }()
 	defer func() { finish(failure) }()
-	client, e := a.client(ctx)
+	client, e := a.upstreamClient(upstreamClientKey{proxy: routing.SelectedProxy(ctx), inference: true})
 	if e != nil {
 		return nil, &fault.Failure{Kind: "invalid", Message: e.Error()}
 	}
@@ -254,23 +264,27 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	if accountdata.LoginJWTExpiredAt(accountdata.JwtExpiresAt(token), shared.NowMS()) {
 		return nil, &fault.Failure{Kind: "auth", Code: "login_expired", Status: 401, Message: "ZCode 登录已过期，请重新授权"}
 	}
-	req.Header = a.upstreamHeaders(token, o.SessionID, shared.UUID(), o.Source)
+	// This endpoint accepts the JSON body without a media type. Keep the configured
+	// app version and send the credential only once.
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Zcode-App-Version", a.zcodeVersion())
+	req.Header["User-Agent"] = nil // Suppress net/http's default User-Agent.
 	if beta != "" {
 		req.Header.Set("Anthropic-Beta", beta)
 	}
-	// Keep the source header and metadata tied to the account's existing
-	// device identity, as the official client does.
-	if device := shared.Str(account["device_mid"]); device != "" {
-		req.Header.Set("X-Device-Mid", device)
+	if o.Source.ForwardAttribution {
+		req.Header.Set("X-Zcode-Session-Type", o.Source.SessionType)
+		if o.Source.QuerySource != "" {
+			req.Header.Set("X-Zcode-Query-Source", o.Source.QuerySource)
+		}
 	}
 	step.Stage = "key_admission"
 	if denied := a.authorizeDispatch(ctx, o, shared.Str(account["id"])); denied != nil {
 		return nil, denied
 	}
-	requestDetail = shared.M{"request_id": req.Header.Get("X-Request-Id"), "trace_id": req.Header.Get("X-Zcode-Trace-Id"), "query_id": req.Header.Get("X-Query-Id"), "session_id": o.SessionID, "session_type": o.Source.SessionType, "query_source": o.Source.QuerySource, "template_mode": o.Source.Template.Mode}
+	requestDetail = shared.M{"session_id": o.SessionID, "session_type": o.Source.SessionType, "query_source": o.Source.QuerySource, "template_mode": o.Source.Template.Mode}
 	requestSecrets = []string{token}
-	r.TraceID = req.Header.Get("X-Zcode-Trace-Id")
-	step.Stage, step.Delivery, step.TraceID = "transport", fault.InferenceUnknown, r.TraceID
+	step.Stage, step.Delivery = "transport", fault.InferenceUnknown
 	*attempts = append(*attempts, attemptUsage{AccountID: shared.Str(account["id"]), State: "unknown"})
 	attempt := &(*attempts)[len(*attempts)-1]
 	upstreamAttempted = true
@@ -287,6 +301,14 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		return nil, routing.TransportFailure(ctx, e)
 	}
 	step.Stage, step.Status = "http_response", res.StatusCode
+	// The upstream may return only a request ID. Use it to correlate logs for this attempt.
+	for _, name := range []string{"X-Zcode-Trace-Id", "X-Trace-Id", "Trace-Id", "X-Request-Id", "Request-Id"} {
+		if id := res.Header.Get(name); id != "" && len(id) <= 256 {
+			r.TraceID = fault.RedactSecrets(id, requestSecrets)
+			step.TraceID = r.TraceID
+			break
+		}
+	}
 	refreshIdle()
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {

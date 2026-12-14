@@ -31,9 +31,6 @@
     "idle_timeout_ms": 120000,
     "total_timeout_ms": 0,
     "captcha": {
-      "browser_backend": "auto",
-      "browser_headless": true,
-      "browser_display": "",
       "playwright_path": "",
       "browser_path": "",
       "node_path": "node",

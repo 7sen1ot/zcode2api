@@ -3,18 +3,9 @@
 package platform
 
 import (
-	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 )
-
-func OSVersion() string {
-	if b, e := os.ReadFile("/proc/sys/kernel/osrelease"); e == nil {
-		return strings.TrimSpace(string(b))
-	}
-	return "unknown"
-}
 
 func HideChildWindow(command *exec.Cmd) {}
 

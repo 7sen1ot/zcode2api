@@ -51,7 +51,6 @@ func defaults() shared.M {
 		"http": shared.M{
 			"first_token_timeout_ms": 60000, "idle_timeout_ms": 120000, "total_timeout_ms": 0,
 			"captcha": shared.M{
-				"browser_backend": "auto", "browser_headless": true, "browser_display": "",
 				"playwright_path": "", "browser_path": "", "node_path": "node", "timeout_ms": 30000,
 			},
 		},

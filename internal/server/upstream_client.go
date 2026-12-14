@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"zcode2api/internal/fault"
-	"zcode2api/internal/platform"
 	wire "zcode2api/internal/protocol"
 	routing "zcode2api/internal/proxy"
 	"zcode2api/internal/shared"
@@ -96,11 +95,19 @@ func clientPlatformID() string {
 	return p + "-" + arch
 }
 
+type upstreamClientKey struct {
+	proxy     string
+	inference bool
+}
+
 func (a *App) client(ctx context.Context) (*http.Client, error) {
-	proxy := routing.SelectedProxy(ctx)
+	return a.upstreamClient(upstreamClientKey{proxy: routing.SelectedProxy(ctx)})
+}
+
+func (a *App) upstreamClient(key upstreamClientKey) (*http.Client, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if c := a.clients[proxy]; c != nil {
+	if c := a.clients[key]; c != nil {
 		return c, nil
 	}
 	if len(a.clients) >= 128 {
@@ -112,12 +119,16 @@ func (a *App) client(ctx context.Context) (*http.Client, error) {
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
+	// Suppress automatic Accept-Encoding for inference without changing other API requests.
+	if key.inference {
+		t.DisableCompression = true
+	}
 	t.MaxIdleConns = 200
 	t.MaxIdleConnsPerHost = 100
 	t.IdleConnTimeout = 90 * time.Second
 	t.DialContext = (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	t.ForceAttemptHTTP2 = true
-	if proxy != "" {
+	if proxy := key.proxy; proxy != "" {
 		u, e := url.Parse(proxy)
 		if e != nil || !routing.ValidProxy(proxy) {
 			return nil, fault.Invalid("proxy_url 仅支持 http(s)://host:port")
@@ -135,7 +146,7 @@ func (a *App) client(ctx context.Context) (*http.Client, error) {
 		}
 	}
 	c := &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	a.clients[proxy] = c
+	a.clients[key] = c
 	return c, nil
 }
 
@@ -240,34 +251,6 @@ func (a *App) customer(ctx context.Context, account shared.M, token string) (fau
 		host = "https://api.z.ai"
 	}
 	return a.api(ctx, account, "GET", host+"/api/biz/customer/getCustomerInfo", "", nil, shared.M{"Authorization": token}, nil)
-}
-
-func (a *App) upstreamHeaders(token, session, id string, source inferenceSource) http.Header {
-	version := a.zcodeVersion()
-	clientPlatform := clientPlatformID()
-	osCategory := runtime.GOOS
-	if osCategory == "darwin" {
-		osCategory = "macos"
-	}
-	clientOSVersion := platform.OSVersion()
-	tz := os.Getenv("TZ")
-	if tz == "" {
-		tz = time.Now().Location().String()
-		if tz == "Local" {
-			_, offset := time.Now().Zone()
-			if offset == 8*3600 {
-				tz = "Asia/Shanghai"
-			}
-		}
-	}
-	h := http.Header{}
-	for k, v := range map[string]string{"authorization": "Bearer " + token, "x-api-key": token, "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "ZCode/" + version, "x-zcode-app-version": version, "x-platform": clientPlatform, "x-client-language": "zh-CN", "x-client-timezone": tz, "x-os-category": osCategory, "x-os-version": clientOSVersion, "x-release-channel": "production", "http-referer": "https://zcode.z.ai", "x-title": "Z Code@electron", "x-zcode-agent": "glm", "x-session-id": session, "x-request-id": id, "x-query-id": shared.UUIDv7(), "x-zcode-trace-id": shared.UUID(), "x-zcode-session-type": source.SessionType} {
-		h.Set(k, v)
-	}
-	if source.QuerySource != "" {
-		h.Set("X-Zcode-Query-Source", source.QuerySource)
-	}
-	return h
 }
 
 func requestMetadataUserID(deviceMid, session string) string {

@@ -18,9 +18,10 @@ import (
 var defaultSubagentInsert string
 
 type inferenceSource struct {
-	SessionType string
-	QuerySource string
-	Template    wire.SystemTemplate
+	SessionType        string
+	QuerySource        string
+	Template           wire.SystemTemplate
+	ForwardAttribution bool
 }
 
 // Claude Code composes user_id as user_<id>_session_<sid>_account_<acct>, so
@@ -115,6 +116,8 @@ func (a *App) parseInferenceSource(r *http.Request) (inferenceSource, error) {
 	if explicitMode && source.SessionType != "" && source.SessionType != template.SessionType() {
 		return source, fault.Invalid("X-Zcode-Session-Type 与 X-Zcode-Template-Mode 不一致")
 	}
+	// Ordinary main turns only need local attribution. Preserve explicit client choices.
+	source.ForwardAttribution = template.SessionType() == wire.TemplateSubagent || source.SessionType != "" || querySourcePattern.MatchString(source.QuerySource)
 	source.Template, source.SessionType = template, template.SessionType()
 	if source.QuerySource == "" {
 		source.QuerySource = template.QuerySource()

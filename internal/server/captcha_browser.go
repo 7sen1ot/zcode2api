@@ -27,20 +27,19 @@ const claimBrowserIdle = 30 * time.Second
 const claimBrowserLaunchTimeout = time.Minute
 
 // Reserve browser startup time separately from SDK verification.
-const claimBrowserStartupBudget = 2*claimBrowserLaunchTimeout + 10*time.Second
+const claimBrowserStartupBudget = claimBrowserLaunchTimeout + 10*time.Second
 
 func captchaOperationTimeout(options shared.M) time.Duration {
 	return shared.Ms(shared.Fallback(options["timeout_ms"], 30000)) + 3*time.Second + claimBrowserStartupBudget
 }
 
 type claimBrowserProcess struct {
-	key        string
-	profileDir string
-	input      io.WriteCloser
-	replies    chan shared.M
-	done       chan struct{}
-	cancel     context.CancelFunc
-	active     bool
+	key     string
+	input   io.WriteCloser
+	replies chan shared.M
+	done    chan struct{}
+	cancel  context.CancelFunc
+	active  bool
 }
 
 type claimBrowserManager struct {
@@ -88,8 +87,19 @@ func (a *App) acquireClaimCaptchaSlot(ctx context.Context) (func(), bool) {
 	}
 }
 
+func browserRuntimeKey(options shared.M) string {
+	return shared.JSON([]any{options["node_path"], options["playwright_path"], options["browser_path"]})
+}
+
 func (a *App) browserParameters(options shared.M) shared.M {
-	return shared.M{"root": a.root, "playwright_path": shared.Str(options["playwright_path"]), "driver_path": filepath.Join(a.data, "tools", "playwright"), "browser_cache": filepath.Join(a.data, "tools", "chromium"), "browser_path": shared.Str(options["browser_path"]), "browser_backend": shared.Str(options["browser_backend"]), "browser_headless": options["browser_headless"], "browser_display": shared.Str(options["browser_display"]), "browser_launch_timeout_ms": claimBrowserLaunchTimeout.Milliseconds(), "solve_slider": true}
+	return shared.M{
+		"root":                      a.root,
+		"playwright_path":           shared.Str(options["playwright_path"]),
+		"driver_path":               filepath.Join(a.data, "tools", "playwright"),
+		"browser_cache":             filepath.Join(a.data, "tools", "chromium"),
+		"browser_path":              shared.Str(options["browser_path"]),
+		"browser_launch_timeout_ms": claimBrowserLaunchTimeout.Milliseconds(),
+	}
 }
 
 func (a *App) writeCaptchaRuntime(name string, source []byte) (string, error) {
@@ -114,16 +124,13 @@ func (a *App) browserHelper() (string, error) {
 }
 
 func (a *App) runBrowserCaptcha(ctx context.Context, options, parameters shared.M) (result shared.M, err error) {
-	// Claim verification and prewarming always run headless; shared settings
-	// still apply to registration and runtime inspection.
-	options = shared.Merge(options, shared.M{"browser_backend": "playwright", "browser_headless": true, "browser_display": ""})
 	manager := a.claimBrowserForContext(ctx)
 	manager.mu.Lock()
 	if ctx.Err() != nil || a.ctx.Err() != nil {
 		manager.mu.Unlock()
 		return nil, context.Canceled
 	}
-	key := shared.JSON([]any{options["node_path"], options["playwright_path"], options["browser_path"], options["browser_backend"], options["browser_headless"], options["browser_display"]})
+	key := browserRuntimeKey(options)
 	if manager.process != nil && manager.process.key != key {
 		a.stopClaimBrowserLocked(manager)
 	}
@@ -158,15 +165,14 @@ func (a *App) runBrowserCaptcha(ctx context.Context, options, parameters shared.
 		if manager.process != process {
 			return
 		}
-		if err != nil || ctx.Err() != nil || result["code"] == "captcha_playwright_missing" || result["code"] == "captcha_browser_missing" || result["code"] == "captcha_browser_launch_failed" || result["code"] == "captcha_display_unavailable" {
+		if err != nil || ctx.Err() != nil || result["code"] == "captcha_playwright_missing" || result["code"] == "captcha_browser_missing" || result["code"] == "captcha_browser_launch_failed" {
 			a.stopClaimBrowserLocked(manager)
 		} else {
 			a.armClaimBrowserLocked(manager)
 		}
 	}()
 	parameters = shared.Merge(a.browserParameters(options), parameters)
-	parameters["headless_only"] = true
-	parameters["browser_profiles"] = process.profileDir
+	parameters["solve_slider"] = true
 	if _, err = io.WriteString(process.input, shared.JSON(parameters)+"\n"); err != nil {
 		return nil, err
 	}
@@ -188,9 +194,6 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 	}
 	helper, err := a.browserHelper()
 	if err != nil {
-		return nil, err
-	}
-	if _, err = a.writeCaptchaRuntime("captcha_native.cjs", captchasdk.CaptchaNativeRuntime); err != nil {
 		return nil, err
 	}
 	if _, err = a.writeCaptchaRuntime("captcha_slider.cjs", captchasdk.CaptchaSliderRuntime); err != nil {
@@ -215,19 +218,9 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 		return nil, err
 	}
 	process := &claimBrowserProcess{key: key, input: input, replies: make(chan shared.M, 1), done: make(chan struct{}), cancel: cancel}
-	profiles := filepath.Join(a.data, "browser-profiles")
-	if err = os.MkdirAll(profiles, 0700); err == nil {
-		process.profileDir, err = os.MkdirTemp(profiles, "worker-")
-	}
-	if err != nil {
-		cancel()
-		input.Close()
-		output.Close()
-		return nil, err
-	}
 	exited := make(chan struct{})
 	command.Cancel = func() error {
-		_ = input.Close() // EOF lets the worker close the browser and clean up its profile.
+		_ = input.Close() // EOF lets the worker close the browser gracefully.
 		time.AfterFunc(3*time.Second, func() {
 			select {
 			case <-exited:
@@ -242,7 +235,6 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 		cancel()
 		input.Close()
 		output.Close()
-		_ = os.Remove(process.profileDir)
 		return nil, err
 	}
 	a.background(func() {
@@ -264,18 +256,6 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 		cancel()
 		_ = command.Wait()
 		close(exited)
-		// Reap the worker's private directory even if it was stopped forcibly.
-		for attempt := range 3 {
-			err := os.RemoveAll(process.profileDir)
-			if err == nil {
-				break
-			}
-			if attempt == 2 {
-				a.log.Printf("清理浏览器配置目录失败: %v", err)
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
 	})
 	return process, nil
 }

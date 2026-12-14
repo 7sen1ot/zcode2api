@@ -22,5 +22,3 @@ func Random(n int) string {
 }
 
 func UUID() string { return googleuuid.NewString() }
-
-func UUIDv7() string { return googleuuid.Must(googleuuid.NewV7()).String() }

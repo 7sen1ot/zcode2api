@@ -120,16 +120,14 @@ func (a *App) registrationOptions(b shared.M) (registrationOptions, error) {
 			}
 		}
 	}
-	for _, field := range []struct{ name, variable string }{{"headless", "ZAI_HEADLESS"}, {"allow_burned", "ZAI_ALLOW_BURNED"}} {
-		if value, present := b[field.name]; present {
-			boolean, valid := value.(bool)
-			if !valid {
-				return o, fmt.Errorf("%s 须为布尔值", field.name)
-			}
-			o.Environment[field.variable] = "0"
-			if boolean {
-				o.Environment[field.variable] = "1"
-			}
+	if value, present := b["allow_burned"]; present {
+		allowBurned, valid := value.(bool)
+		if !valid {
+			return o, fmt.Errorf("allow_burned 须为布尔值")
+		}
+		o.Environment["ZAI_ALLOW_BURNED"] = "0"
+		if allowBurned {
+			o.Environment["ZAI_ALLOW_BURNED"] = "1"
 		}
 	}
 	for _, key := range []string{"python_path", "env_path", "group_id", "proxy_url"} {

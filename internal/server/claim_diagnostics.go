@@ -64,9 +64,23 @@ func claimBrowserDiagnostics(value any) shared.M {
 	return out
 }
 
+// These runtime measurements can be logged. Keep local paths out of the claim log.
+func copyCaptchaMeasurements(dst, src shared.M) {
+	shared.CopyFields(dst, src,
+		"sdk_error_code", "sdk_load_ms", "sdk_init_ms", "sdk_ready_wait_ms", "sdk_prepared_age_ms", "sdk_verify_ms",
+		"request_id", "browser_version", "browser_visibility", "session_reused", "browser_backend", "browser_headless",
+		"browser_webdriver", "browser_origin", "browser_launch_reason", "slider_attempts", "slider_distance",
+	)
+}
+
 func claimLogDetail(detail, diagnostic shared.M) shared.M {
 	out := shared.Clone(detail)
-	shared.CopyFields(out, diagnostic, "batch_id", "verification_mode", "stage", "failure_stage", "sdk_stage", "claim_request_sent", "claim_request_started", "sdk_attempted", "sdk_executed", "sdk_initialized", "ticket_attached", "browser_ticket", "runtime", "sdk_error", "sdk_error_code", "verify_code", "sdk_http_status", "sdk_load_ms", "sdk_init_ms", "sdk_ready_wait_ms", "sdk_prepared_age_ms", "sdk_verify_ms", "request_id", "browser_version", "browser_visibility", "session_reused", "browser_backend", "browser_headless", "browser_webdriver", "browser_origin", "browser_launch_reason", "fallback_code", "browser_verification", "proxy_exit_hash", "proxy_node", "slider_attempts", "slider_distance")
+	copyCaptchaMeasurements(out, diagnostic)
+	shared.CopyFields(out, diagnostic,
+		"batch_id", "verification_mode", "stage", "failure_stage", "sdk_stage", "claim_request_sent", "claim_request_started",
+		"sdk_attempted", "sdk_executed", "sdk_initialized", "ticket_attached", "browser_ticket", "runtime",
+		"sdk_error", "verify_code", "sdk_http_status", "browser_verification", "proxy_exit_hash", "proxy_node",
+	)
 	if status := shared.Integer(diagnostic["http_status"]); status > 0 {
 		out["http_status"] = status
 	}
