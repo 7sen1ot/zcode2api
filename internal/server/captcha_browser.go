@@ -116,8 +116,17 @@ func (a *App) writeCaptchaRuntime(name string, source []byte) (string, error) {
 }
 
 func (a *App) browserHelper() (string, error) {
-	if _, err := a.writeCaptchaRuntime("captcha.cjs", captchasdk.CaptchaRuntime); err != nil {
-		return "", err
+	for _, script := range []struct {
+		name   string
+		source []byte
+	}{
+		{"captcha.cjs", captchasdk.CaptchaRuntime},
+		{"captcha_slider.cjs", captchasdk.CaptchaSliderRuntime},
+		{"captcha_slider.py", captchasdk.CaptchaSliderOCR},
+	} {
+		if _, err := a.writeCaptchaRuntime(script.name, script.source); err != nil {
+			return "", err
+		}
 	}
 	return a.writeCaptchaRuntime("captcha_browser.cjs", captchasdk.CaptchaBrowserRuntime)
 }
@@ -193,12 +202,6 @@ func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProc
 	}
 	helper, err := a.browserHelper()
 	if err != nil {
-		return nil, err
-	}
-	if _, err = a.writeCaptchaRuntime("captcha_slider.cjs", captchasdk.CaptchaSliderRuntime); err != nil {
-		return nil, err
-	}
-	if _, err = a.writeCaptchaRuntime("captcha_slider.py", captchasdk.CaptchaSliderOCR); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(a.ctx)

@@ -166,14 +166,10 @@ def activate(link, proxies=None):
 
 async def solve_until_pass(page, logs, tries=None):
     tries = tries or int(os.environ.get("ZAI_CAPTCHA_TRIES", "3"))
-    prev = ""
     for attempt in range(1, tries + 1):
-        status, prev = await solve(page, attempt, logs, prev)
+        status = await solve(page, attempt, logs)
         if status == "pass":
             return True
-        if status == "lowconf":
-            await page.wait_for_timeout(500)
-            continue
         await page.wait_for_timeout(1200)
     return False
 

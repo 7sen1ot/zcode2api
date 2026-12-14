@@ -69,7 +69,7 @@ func copyCaptchaMeasurements(dst, src shared.M) {
 	shared.CopyFields(dst, src,
 		"sdk_error_code", "sdk_load_ms", "sdk_init_ms", "sdk_ready_wait_ms", "sdk_prepared_age_ms", "sdk_verify_ms",
 		"request_id", "browser_version", "browser_visibility", "session_reused", "browser_backend", "browser_headless",
-		"browser_webdriver", "browser_origin", "browser_launch_reason", "slider_attempts", "slider_distance",
+		"browser_webdriver", "browser_origin", "browser_launch_reason", "slider_attempts", "slider_distance", "ocr_failure",
 	)
 }
 

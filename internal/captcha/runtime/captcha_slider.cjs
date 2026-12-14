@@ -9,7 +9,7 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const DRAG_A = 0.00355, DRAG_B = 0.0770, DRAG_C = -0.005;
 
-// These selectors and the drag calibration come from the working Python solver.
+// Shared by the claim adapter and the registration browser bridge.
 function geometry() {
   const rect = id => {
     const element = document.getElementById(id);
@@ -47,8 +47,7 @@ async function imageData(page, src, deadline) {
   } finally { await response.dispose(); }
 }
 
-// Port of slider.py's brightened-silhouette matcher. Canvas uses the actual
-// challenge pixels, so this fallback needs neither Python nor a rendering shim.
+// Match the brightened silhouette using the actual challenge pixels in Canvas.
 async function brightDistance({ background, piece, scale }) {
   const pixels = async src => {
     const image = new Image(); image.src = src; await image.decode();
@@ -103,45 +102,102 @@ async function brightDistance({ background, piece, scale }) {
   return best > 0 ? Math.round(bestX * scale.bg - (scale.pzOffset + left * scale.pz)) : null;
 }
 
-let ocrPython, ocrUnavailable = false;
-async function ocrDistance(config, request, deadline, signal) {
-  if (ocrUnavailable || signal.aborted) return null;
+let ocrWorker, ocrPython, ocrKey, ocrFailure = '', ocrQueue = Promise.resolve();
+let ocrRetryAt = 0;
+
+function closeOCR() {
+  const worker = ocrWorker;
+  ocrWorker = null;
+  worker?.pending?.(null);
+  worker?.child.stdin.end();
+  worker?.child.kill();
+}
+
+function startOCR(python, config) {
+  const args = ['-I', '-u', path.join(__dirname, 'captcha_slider.py')];
+  if (config.ocr_packages) args.push(config.ocr_packages);
+  const child = spawn(python, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  const worker = { child, pending: null, output: '' };
+  ocrWorker = worker;
+  const failed = error => {
+    if (ocrWorker !== worker) return;
+    if (error?.code === 'ENOENT') worker.pending?.({ available: false, error: 'dependency_missing' });
+    closeOCR();
+  };
+  child.on('error', failed); child.on('close', failed); child.stdin.on('error', failed);
+  child.stdout.on('data', chunk => {
+    worker.output += chunk;
+    if (worker.output.length > 1024) { failed(); return; }
+    const end = worker.output.indexOf('\n');
+    if (end < 0) return;
+    const line = worker.output.slice(0, end);
+    worker.output = worker.output.slice(end + 1);
+    try { worker.pending?.(JSON.parse(line)); }
+    catch { failed(); }
+  });
+  return worker;
+}
+
+function requestOCR(worker, request, expires, signal) {
+  return new Promise(resolve => {
+    const finish = value => {
+      if (worker.pending !== finish) return;
+      worker.pending = null;
+      clearTimeout(timer); signal.removeEventListener('abort', cancel);
+      if (!value && ocrWorker === worker) closeOCR();
+      resolve(value);
+    };
+    const cancel = () => finish(null);
+    const timer = setTimeout(cancel, Math.max(1, expires - Date.now()));
+    worker.pending = finish;
+    signal.addEventListener('abort', cancel, { once: true });
+    worker.child.stdin.write(JSON.stringify(request) + '\n');
+    if (signal.aborted) cancel();
+  });
+}
+
+async function detectDistance(config, request, deadline, signal) {
+  if (signal.aborted || Date.now() >= deadline) return null;
+  const key = JSON.stringify([config.root, config.ocr_python || process.env.ZCODE2API_CAPTCHA_PYTHON, config.ocr_packages]);
+  if (key !== ocrKey) {
+    closeOCR(); ocrKey = key; ocrPython = undefined; ocrFailure = ''; ocrRetryAt = 0;
+  }
+  if (Date.now() < ocrRetryAt) return null;
+  ocrFailure = '';
   const binary = process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python';
-  const candidates = ocrPython ? [ocrPython] : process.env.ZCODE2API_CAPTCHA_PYTHON ? [process.env.ZCODE2API_CAPTCHA_PYTHON] : [
+  const configured = config.ocr_python || process.env.ZCODE2API_CAPTCHA_PYTHON;
+  const candidates = [...new Set([ocrPython, ...(configured ? [configured] : [
     ...['captcha_python/.venv', '.venv', 'grammar_python/.venv'].map(dir => path.join(config.root, dir, binary)).filter(file => fs.existsSync(file)),
     'python3', 'python',
-  ];
+  ])].filter(Boolean))];
   const expires = Math.min(deadline, Date.now() + 8000);
+  let dependencyMissing = true;
   for (const candidate of candidates) {
-    if (signal.aborted || Date.now() >= expires) return null;
-    const detected = await new Promise(resolve => {
-      const child = spawn(candidate, ['-I', path.join(__dirname, 'captcha_slider.py')], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-      let output = '', settled = false;
-      const finish = value => {
-        if (settled) return;
-        settled = true; clearTimeout(timer); signal.removeEventListener('abort', cancel);
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-        resolve(value);
-      };
-      const cancel = () => finish(null);
-      const timer = setTimeout(cancel, Math.max(1, expires - Date.now()));
-      signal.addEventListener('abort', cancel, { once: true });
-      child.on('error', cancel); child.stdin.on('error', cancel);
-      child.stdout.on('data', chunk => { output += chunk; if (output.length > 1024) cancel(); });
-      child.on('close', () => {
-        try {
-          const value = JSON.parse(output);
-          finish(value.available === true ? value : null);
-        }
-        catch { finish(null); }
-      });
-      child.stdin.end(JSON.stringify(request));
-      if (signal.aborted) cancel();
-    });
-    if (detected) { ocrPython = candidate; return Number.isFinite(detected.distance) ? detected.distance : null; }
+    if (signal.aborted) return null;
+    if (Date.now() >= expires) { dependencyMissing = false; break; }
+    const worker = ocrWorker || startOCR(candidate, config);
+    const detected = await requestOCR(worker, request, expires, signal);
+    if (signal.aborted) return null;
+    if (detected?.available === true) {
+      ocrPython = candidate;
+      ocrFailure = ''; ocrRetryAt = 0;
+      return Number.isFinite(detected.distance) ? detected.distance : null;
+    }
+    if (detected?.error !== 'dependency_missing') dependencyMissing = false;
+    closeOCR();
   }
-  ocrUnavailable = true;
+  // A dead/initializing worker is inconclusive. Even confirmed missing
+  // dependencies are re-probed so repairs do not require restarting Node.
+  ocrFailure = dependencyMissing ? 'dependency_missing' : 'worker_error';
+  ocrRetryAt = Date.now() + (dependencyMissing ? 60000 : 5000);
+  console.error(dependencyMissing ? 'OCR 不可用，检测到依赖缺失' : 'OCR 不可用，工作进程异常');
   return null;
+}
+
+function ocrDistance(config, request, deadline, signal) {
+  const result = ocrQueue.then(() => detectDistance(config, request, deadline, signal));
+  ocrQueue = result.catch(() => {});
+  return result;
 }
 
 async function clickVisible(page, selectors, deadline) {
@@ -154,7 +210,13 @@ async function clickVisible(page, selectors, deadline) {
   return false;
 }
 
-async function drag(page, distance, deadline, signal) {
+const challengeKey = state => JSON.stringify([state.bg, state.piece]);
+
+function sliderVisible(state) {
+  return state.img?.w > 50 && state.handle?.w > 5 && state.strip?.w > 0 && !!state.bg && !!state.piece;
+}
+
+async function drag(page, distance, deadline, signal, key) {
   const sleep = async ms => {
     if (signal.aborted || Date.now() >= deadline) throw new Error('Slider canceled');
     await pause(ms);
@@ -166,7 +228,7 @@ async function drag(page, distance, deadline, signal) {
     await page.bringToFront();
     await sleep(400);
     const initial = await page.evaluate(geometry);
-    if (!initial.handle?.w || !initial.strip?.w) return false;
+    if (!sliderVisible(initial) || challengeKey(initial) !== key) return false;
     const sx = initial.handle.left + initial.handle.w / 2, sy = initial.handle.top + initial.handle.h / 2;
     const startLeft = initial.strip.left;
     for (let i = 0; i < 3; i++) {
@@ -179,6 +241,7 @@ async function drag(page, distance, deadline, signal) {
       await page.mouse.down(); pressed = true; await sleep(100);
       await page.mouse.move(sx + 12, sy); await sleep(80);
       const state = await page.evaluate(geometry);
+      if (challengeKey(state) !== key) return false;
       if (state.strip && Math.abs(state.strip.left - startLeft) > 0.2) { engaged = true; break; }
       await page.mouse.up(); pressed = false; await sleep(400);
     }
@@ -203,7 +266,7 @@ async function drag(page, distance, deadline, signal) {
     await sleep(random(100, 200));
     for (let i = 0; i < 3; i++) {
       const state = await page.evaluate(geometry);
-      if (!state.strip?.w) return false;
+      if (!state.strip?.w || challengeKey(state) !== key) return false;
       const remaining = distance - (state.strip.left - startLeft);
       if (Math.abs(remaining) <= 1) break;
       cx += clamp(remaining / Math.max(0.35, 2 * DRAG_A * (cx - sx) + DRAG_B), -30, 30);
@@ -217,7 +280,42 @@ async function drag(page, distance, deadline, signal) {
   }
 }
 
+class SliderSolver {
+  constructor(config) {
+    this.config = config;
+    this.key = '';
+    this.candidateIndex = 0;
+  }
+
+  async solve(page, deadline, signal, stopped = () => false) {
+    const state = await page.evaluate(geometry);
+    if (!sliderVisible(state)) return { ok: false, code: 'captcha_slider_unavailable' };
+    const key = challengeKey(state);
+    if (key !== this.key) { this.key = key; this.candidateIndex = 0; }
+    const [background, piece] = await Promise.all([imageData(page, state.bg, deadline), imageData(page, state.piece, deadline)]);
+    const bright = await page.evaluate(brightDistance, { background, piece, scale: state.scale }).catch(() => null);
+    const ocr = await ocrDistance(this.config, { background: background.slice(background.indexOf(',') + 1), piece: piece.slice(piece.indexOf(',') + 1), scale: state.scale }, deadline, signal);
+    if (signal.aborted || Date.now() >= deadline || stopped()) return { ok: false, code: 'captcha_canceled' };
+    const current = await page.evaluate(geometry);
+    if (!sliderVisible(current) || challengeKey(current) !== key) return { ok: false, code: 'captcha_challenge_changed' };
+    const candidates = [];
+    for (let offset = 0; offset <= 8; offset++) for (const base of [ocr, bright]) {
+      if (!Number.isFinite(base) || base < 5) continue;
+      for (const value of offset ? [base + offset, base - offset] : [base]) {
+        const candidate = Math.max(5, Math.round(value));
+        if (!candidates.includes(candidate)) candidates.push(candidate);
+      }
+    }
+    if (!candidates.length) return { ok: false, code: 'captcha_gap_not_found' };
+    const distance = candidates[Math.min(this.candidateIndex, candidates.length - 1)];
+    if (!await drag(page, distance, deadline, signal, key)) return { ok: false, code: 'captcha_slider_unavailable' };
+    this.candidateIndex++;
+    return { ok: true, distance };
+  }
+}
+
 async function solveSlider(page, config, deadline, signal) {
+  const solver = new SliderSolver(config);
   let verdict, attempts = 0, refresh = false, lastTrigger = 0, initialRefusal = false;
   const received = async response => {
     try {
@@ -242,9 +340,10 @@ async function solveSlider(page, config, deadline, signal) {
       }
       // A positive response is not a ticket. Wait for the SDK's success callback.
       if (verdict?.passed) { await pause(100); continue; }
+      if (verdict?.code === 'F015') verdict = undefined;
       const state = await page.evaluate(geometry);
       if (!state.started) { await pause(150); continue; }
-      const visible = state.img?.w > 50 && state.handle?.w > 5 && state.strip?.w > 0 && state.bg && state.piece;
+      const visible = sliderVisible(state);
       if (refresh || !visible) {
         if (!refresh && !state.canTrigger) { await pause(150); continue; }
         if (Date.now() - lastTrigger >= 1000) {
@@ -252,7 +351,10 @@ async function solveSlider(page, config, deadline, signal) {
           const clicked = await clickVisible(page, refresh || state.floatOpen
             ? ['#aliyunCaptcha-btn-refresh']
             : ['#aliyunCaptcha-captcha-body', '#z2a-captcha', '#z2a-captcha-button'], deadline).catch(() => false);
-          if (clicked) { refresh = false; verdict = undefined; }
+          if (clicked) {
+            refresh = false;
+            if (verdict?.code === 'F015') verdict = undefined;
+          }
         }
         await pause(250); continue;
       }
@@ -260,27 +362,12 @@ async function solveSlider(page, config, deadline, signal) {
       await page.evaluate(attempt => {
         Object.assign(window.__captchaProgress, { stage: 'sdk_slider', slider_attempts: attempt });
       }, attempts);
-      const [background, piece] = await Promise.all([imageData(page, state.bg, deadline), imageData(page, state.piece, deadline)]);
-      const bright = await page.evaluate(brightDistance, { background, piece, scale: state.scale }).catch(() => null);
-      const ocr = await ocrDistance(config, { background: background.slice(background.indexOf(',') + 1), piece: piece.slice(piece.indexOf(',') + 1), scale: state.scale }, deadline, signal);
+      const result = await solver.solve(page, deadline, signal, () => verdict && (verdict.passed || verdict.code !== 'F015'));
       if (signal.aborted) return;
       if (verdict && (verdict.passed || verdict.code !== 'F015')) continue;
-      // A refreshed image needs its own estimates; coordinates never cross challenges.
-      const current = await page.evaluate(geometry);
-      if (current.bg !== state.bg || current.piece !== state.piece || !current.strip?.w) continue;
-      const candidates = [];
-      for (let offset = 0; offset <= 8; offset++) for (const base of [ocr, bright]) {
-        if (!Number.isFinite(base) || base < 5) continue;
-        for (const value of offset ? [base + offset, base - offset] : [base]) {
-          const candidate = Math.max(5, Math.round(value));
-          if (!candidates.includes(candidate)) candidates.push(candidate);
-        }
-      }
-      if (!candidates.length) { refresh = true; continue; }
-      const distance = candidates[Math.min(attempts - 1, candidates.length - 1)];
-      await page.evaluate(value => { window.__captchaProgress.slider_distance = value; }, distance);
-      verdict = undefined;
-      if (!await drag(page, distance, deadline, signal)) { refresh = true; continue; }
+      if (result.code === 'captcha_challenge_changed') continue;
+      if (!result.ok) { refresh = true; continue; }
+      await page.evaluate(value => { window.__captchaProgress.slider_distance = value; }, result.distance);
       const until = Math.min(deadline, Date.now() + 6000);
       while (!signal.aborted && Date.now() < until && !verdict) {
         await pause(200);
@@ -297,4 +384,4 @@ async function solveSlider(page, config, deadline, signal) {
   }
 }
 
-module.exports = { solveSlider };
+module.exports = { solveSlider, SliderSolver, closeOCR, get ocrFailure() { return ocrFailure; } };

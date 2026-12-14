@@ -201,6 +201,10 @@ async function verify(browser, sessions, config) {
     await slider;
     keepPrepared = config.action === 'prepare' && result.ok;
     const progress = { ...await page.evaluate(() => ({ ...window.__captchaProgress, browser_visibility: document.visibilityState, browser_webdriver: navigator.webdriver, browser_origin: location.origin })).catch(() => ({})), runtime: 'browser', browser_version: browser.version(), session_reused: reused };
+    if (slider && progress.slider_attempts) {
+      const { ocrFailure } = require('./captcha_slider.cjs');
+      if (ocrFailure) progress.ocr_failure = ocrFailure;
+    }
     const storage = await context.storageState();
     const state = Buffer.byteLength(JSON.stringify(storage)) <= (16 << 10) ? { browserStorage: storage } : undefined;
     const { resourceStatus, retryAfter, networkFailed } = session;
@@ -230,11 +234,13 @@ async function worker() {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    require('./captcha_slider.cjs').closeOCR();
     sessions.clear();
     await browser?.close().catch(() => {});
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  process.once('exit', () => require('./captcha_slider.cjs').closeOCR());
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on('close', shutdown);
   input.on('line', line => {
