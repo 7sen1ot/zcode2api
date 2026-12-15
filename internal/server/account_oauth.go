@@ -12,8 +12,31 @@ import (
 	"zcode2api/internal/shared"
 )
 
+// Keep the local flow ID and requested provider stable across both recovery steps.
+func oauthStep(r shared.M) string {
+	if shared.Str(r["upstream_flow_id"]) == "" {
+		return "login"
+	}
+	if shared.Str(r["link_subject_hash"]) == "" {
+		return "link_cn"
+	}
+	return "retry_bigmodel"
+}
+
 func publicFlow(r shared.M) shared.M {
-	return shared.M{"ok": true, "flow_id": r["flow_id"], "status": r["status"], "error": r["error"], "account_id": r["account_id"], "result": shared.Parse(r["result_json"], nil), "authorize_url": r["authorize_url"], "expires_at": r["expires_at"], "provider": r["provider"], "target_id": r["account_rowid"]}
+	return shared.M{
+		"ok": true, "flow_id": r["flow_id"], "status": r["status"], "error": r["error"],
+		"account_id": r["account_id"], "result": shared.Parse(r["result_json"], nil),
+		"authorize_url": r["authorize_url"], "expires_at": r["expires_at"],
+		"provider": r["provider"], "target_id": r["account_rowid"], "step": oauthStep(r),
+	}
+}
+
+func oauthRedirectKey(provider string) string {
+	if provider == "bigmodel" {
+		return "redirect"
+	}
+	return "redirect_uri"
 }
 
 func (a *App) startOAuth(ctx context.Context, provider, target string, force bool) (shared.M, error) {
@@ -51,6 +74,26 @@ func (a *App) startOAuth(ctx context.Context, provider, target string, force boo
 		a.reauth[target] = shared.NowMS()
 		a.mu.Unlock()
 	}
+	init, err := a.initOAuth(ctx, provider)
+	if err != nil {
+		return nil, err
+	}
+	now := shared.NowMS()
+	err = a.exec("INSERT INTO oauth_flows(flow_id,account_rowid,provider,poll_token_enc,authorize_url,status,created_at,expires_at,poll_interval_sec,updated_at) VALUES(?,?,?,?,?,'pending',?,?,?,?)", init.id, shared.Nullable(target), provider, init.encryptedToken, init.authorizeURL, now, init.expires, init.interval, now)
+	if err != nil {
+		return nil, err
+	}
+	a.watchOAuth(init.id)
+	return shared.M{"ok": true, "reused": false, "flow_id": init.id, "authorize_url": init.authorizeURL, "expires_at": init.expires, "provider": provider, "step": "login"}, nil
+}
+
+type oauthInit struct {
+	id, encryptedToken, authorizeURL string
+	expires                         int64
+	interval                        float64
+}
+
+func (a *App) initOAuth(ctx context.Context, provider string) (*oauthInit, error) {
 	token := shared.Random(32)
 	res, e := a.api(ctx, nil, "POST", "/api/v1/oauth/cli/init", token, shared.M{"provider": provider}, nil, nil)
 	if e != nil {
@@ -71,19 +114,41 @@ func (a *App) startOAuth(ctx context.Context, provider, target string, force boo
 	if !shared.IntegerInRange(d["expires_at"], 1, 9007199254740) || math.IsNaN(interval) || math.IsInf(interval, 0) || expires <= shared.NowMS() || interval < 1 || interval*1000 >= float64(expires-shared.NowMS()) {
 		return nil, fmt.Errorf("授权初始化响应的有效期或轮询间隔无效")
 	}
-	// This is a CLI polling flow. Its server-issued HTTPS callback completes
-	// the flow we poll; a zcode:// callback instead signs in the desktop app.
-	// Preserve the entire URL, including each provider's redirect and state.
+	if provider == "bigmodel" || provider == "zai_cn" {
+		// Match ZCode's desktop polling bridge. Only Z.ai CN needs an explicit
+		// provider on the bridge; the authorization site and state come from init.
+		bridge := a.origin + "/app/oauth/login?redirect=" + url.QueryEscape("zcode://oauth/callback") + "&app_version=" + url.QueryEscape(a.zcodeVersion())
+		if provider == "zai_cn" {
+			bridge += "&provider=zai_cn"
+		}
+		query := u.Query()
+		query.Set(oauthRedirectKey(provider), bridge)
+		u.RawQuery = query.Encode()
+		authorizeURL = u.String()
+	}
 	enc, e := accountdata.Encrypt(token, a.secret)
 	if e != nil {
 		return nil, e
 	}
-	e = a.exec("INSERT INTO oauth_flows(flow_id,account_rowid,provider,poll_token_enc,authorize_url,status,created_at,expires_at,poll_interval_sec,updated_at) VALUES(?,?,?,?,?,'pending',?,?,?,?)", id, shared.Nullable(target), provider, enc, authorizeURL, shared.NowMS(), expires, interval, shared.NowMS())
-	if e != nil {
-		return nil, e
+	return &oauthInit{id: id, encryptedToken: enc, authorizeURL: authorizeURL, expires: expires, interval: interval}, nil
+}
+
+func (a *App) advanceBigModelOAuth(ctx context.Context, id, subject string) error {
+	provider, status := "zai_cn", "pending"
+	var subjectHash any
+	if subject != "" {
+		provider, status = "bigmodel", "exchanging"
+		subjectHash = shared.Hash(subject)
 	}
-	a.watchOAuth(id)
-	return shared.M{"ok": true, "reused": false, "flow_id": id, "authorize_url": authorizeURL, "expires_at": expires, "provider": provider}, nil
+	next, err := a.initOAuth(ctx, provider)
+	if err != nil {
+		return err
+	}
+	// Replace the spent poll token and URL together. A concurrent cancellation wins.
+	return a.exec(`UPDATE oauth_flows SET upstream_flow_id=?,link_subject_hash=?,poll_token_enc=?,
+		authorize_url=?,expires_at=?,poll_interval_sec=?,status='pending',error=NULL,updated_at=?
+		WHERE flow_id=? AND provider='bigmodel' AND status=?`,
+		next.id, subjectHash, next.encryptedToken, next.authorizeURL, next.expires, next.interval, shared.NowMS(), id, status)
 }
 
 func (a *App) restoreOAuth(flows []any) {
@@ -135,7 +200,8 @@ func (a *App) watchOAuth(id string) {
 				_ = a.exec("UPDATE oauth_flows SET status='failed',poll_token_enc='',error=?,updated_at=? WHERE flow_id=? AND status='pending'", "无法恢复授权流程", shared.NowMS(), id)
 				return
 			}
-			res, e := a.api(a.ctx, nil, "GET", "/api/v1/oauth/cli/poll/"+url.PathEscape(id), token, nil, nil, nil)
+			upstreamID := shared.Str(shared.First(r["upstream_flow_id"], id))
+			res, e := a.api(a.ctx, nil, "GET", "/api/v1/oauth/cli/poll/"+url.PathEscape(upstreamID), token, nil, nil, nil)
 			// Expiry while waiting for the network is still an expired flow,
 			// not an unexplained HTTP 400 or a late credential update.
 			if shared.Integer(r["expires_at"]) <= shared.NowMS() {
@@ -146,7 +212,14 @@ func (a *App) watchOAuth(id string) {
 				continue
 			}
 			if res.Status >= 400 && res.Status < 500 && res.Status != 408 && res.Status != 429 {
-				_ = a.exec("UPDATE oauth_flows SET status='failed',poll_token_enc='',error=?,updated_at=? WHERE flow_id=? AND status='pending'", fmt.Sprintf("授权失败 HTTP %d", res.Status), shared.NowMS(), id)
+				message := fmt.Sprintf("授权失败 HTTP %d", res.Status)
+				if shared.Str(r["provider"]) == "bigmodel" && res.Status == 400 && shared.CodeIs(res.JSON["code"], 3004) {
+					if oauthStep(r) == "login" && a.advanceBigModelOAuth(a.ctx, id, "") == nil {
+						continue
+					}
+					message = "授权流程已失效（HTTP 400，3004）。请用同一手机号在 https://zcode.z.ai/cn 完成登录和授权，再重新发起旧版授权。"
+				}
+				_ = a.exec("UPDATE oauth_flows SET status='failed',poll_token_enc='',error=?,updated_at=? WHERE flow_id=? AND status='pending'", message, shared.NowMS(), id)
 				return
 			}
 			if !res.OK {
@@ -180,6 +253,8 @@ func (a *App) watchOAuth(id string) {
 			completed, e := a.completeOAuth(a.ctx, r, d)
 			if e != nil {
 				_ = a.exec("UPDATE oauth_flows SET status='failed',poll_token_enc='',error=?,updated_at=? WHERE flow_id=?", e.Error(), shared.NowMS(), id)
+			} else if oauthStep(r) == "link_cn" {
+				continue
 			} else {
 				_ = a.exec("UPDATE oauth_flows SET status='done',poll_token_enc='',error=NULL,account_id=?,result_json=?,updated_at=? WHERE flow_id=?", completed["id"], shared.JSON(completed), shared.NowMS(), id)
 			}
@@ -190,6 +265,9 @@ func (a *App) watchOAuth(id string) {
 
 func (a *App) completeOAuth(ctx context.Context, flow, data shared.M) (shared.M, error) {
 	provider := shared.Str(flow["provider"])
+	if oauthStep(flow) == "link_cn" {
+		provider = "zai_cn"
+	}
 	if !accountdata.ValidLoginProvider(provider) {
 		return nil, fmt.Errorf("授权登录渠道无效")
 	}
@@ -201,11 +279,7 @@ func (a *App) completeOAuth(ctx context.Context, flow, data shared.M) (shared.M,
 		if err != nil || u.Query().Get("state") != shared.Str(data["state"]) {
 			return nil, fmt.Errorf("授权响应与当前流程不匹配，请重新授权")
 		}
-		redirectKey := "redirect_uri"
-		if provider == "bigmodel" {
-			redirectKey = "redirect"
-		}
-		redirect := u.Query().Get(redirectKey)
+		redirect := u.Query().Get(oauthRedirectKey(provider))
 		if redirect == "" {
 			return nil, fmt.Errorf("授权流程缺少回调地址，请重新授权")
 		}
@@ -225,6 +299,27 @@ func (a *App) completeOAuth(ctx context.Context, flow, data shared.M) (shared.M,
 	tokens, identity, err := accountdata.NewLoginTokens(provider, shared.Str(data["token"]), profile)
 	if err != nil {
 		return nil, err
+	}
+	switch oauthStep(flow) {
+	case "link_cn":
+		// ZCode performs the link during CN sign-in. Never save this intermediate session.
+		if target := shared.Str(flow["account_rowid"]); target != "" {
+			account, err := a.readAccount(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			if account == nil || shared.Str(account["customer_id"]) != identity || a.accountLoginProvider(account) != "bigmodel" {
+				return nil, fmt.Errorf("国内授权身份与原 BigModel 账号不一致，未更新凭据")
+			}
+		}
+		if err := a.advanceBigModelOAuth(ctx, shared.Str(flow["flow_id"]), identity); err != nil {
+			return nil, fmt.Errorf("国内授权已完成，无法发起旧版登录，请重新授权：%w", err)
+		}
+		return nil, nil
+	case "retry_bigmodel":
+		if shared.Hash(identity) != shared.Str(flow["link_subject_hash"]) {
+			return nil, fmt.Errorf("BigModel 与国内授权返回的 ZCode 身份不同，未保存账号。请确认两次使用同一手机号")
+		}
 	}
 	var expiry any
 	if provider == "bigmodel" {

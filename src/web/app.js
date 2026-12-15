@@ -1094,6 +1094,18 @@ function addAccountModal(target = null) {
     showOAuthFlow(await api('/api/accounts/oauth/start', { method: 'POST', body: { provider: $('#i-provider', form).value, account_id: target?.id } }));
   });
   $('#i-oauth', form).addEventListener('click', startOAuth);
+  const recoverySteps = {
+    link_cn: {
+      action: '关联 Z.ai 国内账号',
+      hint: '第 1 步，共 2 步。旧版授权已失效（3004）。请用同一手机号完成 Z.ai 国内授权，再回到此处。这里只关联身份，不会添加国内账号。',
+      waiting: '等待 Z.ai 国内授权…'
+    },
+    retry_bigmodel: {
+      action: '继续 BigModel 旧版登录',
+      hint: '第 2 步，共 2 步。国内授权已完成。请用同一账号重新授权 BigModel，身份一致后才会保存旧版账号。',
+      waiting: '等待 BigModel 旧版授权…'
+    }
+  };
   function showOAuthFlow(r) {
     if (!r?.flow_id || !r.authorize_url) { toast(r?.error || '授权失败，请重试', 'err'); return; }
     stopWatch();
@@ -1101,19 +1113,27 @@ function addAccountModal(target = null) {
     let checking = false;
     const box = $('#oauth-box', form);
     const expiresAt = Number(r.expires_at) || 0;
+    const step = recoverySteps[r.step];
+    const waiting = step?.waiting || '等待授权…';
     box.innerHTML = `
+      ${step ? `<p class="inline-notice" role="status">${esc(step.hint)}</p>` : ''}
       <div class="row" style="gap:8px;margin:0 0 10px">
-        <button class="btn primary" id="oauth-open">${icon('plug', 14)}打开授权页面</button>
+        <button class="btn primary" id="oauth-open">${icon('plug', 14)}${esc(step?.action || '打开授权页面')}</button>
         <button class="btn" id="oauth-copy">复制链接</button>
+        ${step ? '<button class="btn" id="oauth-cancel">取消授权</button>' : ''}
       </div>
       <p class="muted" style="margin:0 0 12px;font-size:var(--font-size-caption)">链接有效期 <b id="oauth-expire" class="mono" role="timer" aria-live="off">${expiresAt ? fmtDur(expiresAt - Date.now()) : '—'}</b></p>
       <div class="row" style="gap:10px;align-items:center">
-        <span class="muted" id="oauth-status" style="display:inline-flex;align-items:center;gap:6px"><span class="spinner"></span>等待授权…</span>
+        <span class="muted" id="oauth-status" style="display:inline-flex;align-items:center;gap:6px"><span class="spinner"></span>${esc(waiting)}</span>
         <button class="btn" id="oauth-checknow" style="height:26px;padding:0 10px;font-size:var(--font-size-caption)">检查授权状态</button>
       </div>`;
     $('#oauth-open', box).addEventListener('click', () => window.open(r.authorize_url, '_blank', 'noopener'));
     $('#oauth-copy', box).addEventListener('click', event => copyText(r.authorize_url, '授权链接已复制', '请从授权页地址栏复制', event.currentTarget));
     $('#oauth-checknow', box).addEventListener('click', () => check());
+    $('#oauth-cancel', box)?.addEventListener('click', event => buttonAction(event.currentTarget, async () => {
+      await api(`/api/accounts/oauth/cancel/${encodeURIComponent(r.flow_id)}`, { method: 'POST', body: {} });
+      await check();
+    }));
     const setStage = (text, busy = true) => {
       const el = $('#oauth-status', box);
       if (el && (el.textContent !== text || !!el.querySelector('.spinner') !== busy)) el.innerHTML = `${busy ? '<span class="spinner"></span>' : ''}${esc(text)}`;
@@ -1128,7 +1148,8 @@ function addAccountModal(target = null) {
         if (!document.body.contains(box)) { stopWatch(); return; }
         if (status.status === 'done') return showOAuthDone(status);
         if (['failed', 'expired', 'cancelled'].includes(status.status)) return showOAuthFail(status);
-        setStage(status.status === 'exchanging' ? '处理授权结果…' : (status.error || '等待授权…'));
+        if (status.status === 'pending' && status.step !== r.step) return showOAuthFlow(status);
+        setStage(status.status === 'exchanging' ? '处理授权结果…' : (status.error || waiting));
         const exp = $('#oauth-expire', box);
         if (exp && expiresAt) exp.textContent = fmtDur(expiresAt - Date.now());
       } catch (err) { if (generation === flowGeneration) setStage('状态查询失败：' + err.message, false); }
@@ -1174,8 +1195,17 @@ function addAccountModal(target = null) {
     const matching = flows.filter((x) => target ? x.target_id === target.id : !x.target_id);
     const pending = $('#oauth-pending', form);
     if (!matching.length) return;
-    pending.innerHTML = matching.map((f, i) => `<button class="btn" data-flow-index="${i}">继续 ${esc(loginProviderLabel(f.provider))} 授权</button>`).join(' ');
-    pending.addEventListener('click', (e) => { const b = e.target.closest('[data-flow-index]'); if (b) showOAuthFlow(matching[Number(b.dataset.flowIndex)]); });
+    pending.innerHTML = matching.map((f, i) => `<button class="btn" data-flow-index="${i}">${esc(recoverySteps[f.step]?.action || '继续 ' + loginProviderLabel(f.provider) + ' 授权')}</button>`).join(' ');
+    pending.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-flow-index]');
+      if (!b) return;
+      const flow = matching[Number(b.dataset.flowIndex)];
+      buttonAction(b, async () => {
+        const status = await api(`/api/accounts/oauth/status/${encodeURIComponent(flow.flow_id)}`);
+        if (form.isConnected) showOAuthFlow(status);
+        b.remove();
+      });
+    });
   }).catch(() => {});
 }
 

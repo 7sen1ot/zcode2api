@@ -121,6 +121,8 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 );
 CREATE TABLE IF NOT EXISTS oauth_flows (
   flow_id TEXT PRIMARY KEY,
+  upstream_flow_id TEXT,
+  link_subject_hash TEXT,
   account_rowid TEXT,
   provider TEXT NOT NULL,
   poll_token_enc TEXT NOT NULL,
