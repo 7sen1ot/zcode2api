@@ -566,7 +566,8 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if typ == "content_block_delta" {
 			buffer := openBlocks[idx]
 			if buffer == nil {
-				return fault.ProviderFailure(shared.M{"message": "上游内容块缺少 start 事件"}, 502, "")
+				// Drop orphan deltas before forwarding raw frames to Anthropic clients.
+				return nil
 			}
 			b := content[idx]
 			d := shared.Obj(event["delta"])
@@ -608,7 +609,8 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if typ == "content_block_stop" {
 			buffer := openBlocks[idx]
 			if buffer == nil {
-				return fault.ProviderFailure(shared.M{"message": "上游内容块缺少 start 事件"}, 502, "")
+				// Ignore stops for missing or already closed blocks.
+				return nil
 			}
 			delete(openBlocks, idx)
 			b := content[idx]
