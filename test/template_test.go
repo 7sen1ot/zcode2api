@@ -42,8 +42,12 @@ func TestGatewayTemplateModes(t *testing.T) {
 		default:
 			t.Fatal("gateway returned a response without forwarding the request")
 		}
-		if sent.SessionType != mode || sent.QuerySource != source {
-			t.Errorf("upstream received session %q, source %q; want %q, %q", sent.SessionType, sent.QuerySource, mode, source)
+		wantSession, wantSource := mode, source
+		if mode == "main" && headers.Get(sessionHeader) == "" && headers.Get(sourceHeader) == "" {
+			wantSession, wantSource = "", ""
+		}
+		if sent.SessionType != wantSession || sent.QuerySource != wantSource {
+			t.Errorf("upstream received session %q, source %q; want %q, %q", sent.SessionType, sent.QuerySource, wantSession, wantSource)
 		}
 		blocks := 3
 		if mode == "subagent" {

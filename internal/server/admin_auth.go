@@ -32,14 +32,15 @@ func adminSessionToken(r *http.Request) string {
 	return token
 }
 
-func (a *App) adminCredentialHash() string {
-	mac := hmac.New(sha256.New, []byte(a.secret))
-	_, _ = mac.Write([]byte(shared.Str(a.configValue("admin_password"))))
+// The admin password and master key are loaded only at startup.
+func adminCredentialHash(secret, password string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(password))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (a *App) newAdminSession(ctx context.Context) (string, int64, error) {
-	now, credentialHash := shared.NowMS(), a.adminCredentialHash()
+	now, credentialHash := shared.NowMS(), a.adminSessionHash
 	if _, err := a.db.ExecContext(ctx, "DELETE FROM admin_sessions WHERE expires_at<=? OR credential_hash<>?", now, credentialHash); err != nil {
 		return "", 0, err
 	}
@@ -56,7 +57,7 @@ func (a *App) adminAuth(ctx context.Context, token string) (bool, error) {
 		return false, nil
 	}
 	var expiry int64
-	err := a.db.QueryRowContext(ctx, "SELECT expires_at FROM admin_sessions WHERE token_hash=? AND credential_hash=?", shared.Hash(token), a.adminCredentialHash()).Scan(&expiry)
+	err := a.db.QueryRowContext(ctx, "SELECT expires_at FROM admin_sessions WHERE token_hash=? AND credential_hash=?", shared.Hash(token), a.adminSessionHash).Scan(&expiry)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}

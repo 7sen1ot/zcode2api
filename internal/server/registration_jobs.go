@@ -3,9 +3,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -34,13 +34,21 @@ type registrationOptions struct {
 	Browser                 shared.M
 }
 
-func (a *App) registrationStatus() shared.M {
+func (a *App) registrationStatus(task string, after int) shared.M {
 	a.registration.mu.Lock()
 	defer a.registration.mu.Unlock()
 	if a.registration.state == nil {
 		return shared.M{"ok": true, "status": "idle"}
 	}
-	return shared.Clone(a.registration.state)
+	// Results are immutable and appended in completion order. A new task
+	// resets the cursor, even if it has already completed more attempts.
+	out := maps.Clone(a.registration.state)
+	results := out["results"].([]registrationAttempt)
+	if task == out["id"] && after > 0 && after <= len(results) {
+		out["results"] = results[after:len(results):len(results)]
+		out["results_offset"] = after
+	}
+	return out
 }
 
 func (a *App) cancelRegistration() shared.M {
@@ -120,16 +128,14 @@ func (a *App) registrationOptions(b shared.M) (registrationOptions, error) {
 			}
 		}
 	}
-	for _, field := range []struct{ name, variable string }{{"headless", "ZAI_HEADLESS"}, {"allow_burned", "ZAI_ALLOW_BURNED"}} {
-		if value, present := b[field.name]; present {
-			boolean, valid := value.(bool)
-			if !valid {
-				return o, fmt.Errorf("%s 须为布尔值", field.name)
-			}
-			o.Environment[field.variable] = "0"
-			if boolean {
-				o.Environment[field.variable] = "1"
-			}
+	if value, present := b["allow_burned"]; present {
+		allowBurned, valid := value.(bool)
+		if !valid {
+			return o, fmt.Errorf("allow_burned 须为布尔值")
+		}
+		o.Environment["ZAI_ALLOW_BURNED"] = "0"
+		if allowBurned {
+			o.Environment["ZAI_ALLOW_BURNED"] = "1"
 		}
 	}
 	for _, key := range []string{"python_path", "env_path", "group_id", "proxy_url"} {
@@ -179,11 +185,7 @@ func (a *App) registrationOptions(b shared.M) (registrationOptions, error) {
 	}
 	python := shared.Str(shared.Fallback(b["python_path"], os.Getenv("ZCODE2API_REGISTRATION_PYTHON")))
 	if python == "" {
-		python = filepath.Join(a.root, "registration_python", ".venv", "bin", "python")
-		if runtime.GOOS == "windows" {
-			python = filepath.Join(a.root, "registration_python", ".venv", "Scripts", "python.exe")
-		}
-		o.Python, err = platform.ResolveExecutable(a.root, python, "python3", "python")
+		o.Python, err = platform.DefaultPython(a.root, "registration_python")
 	} else {
 		o.Python, err = platform.ResolveExecutable(a.root, python)
 	}
@@ -210,9 +212,9 @@ func (a *App) startRegistration(b shared.M) (any, int, error) {
 	id := "register_" + shared.Random(8)
 	ctx, cancel := context.WithTimeout(a.ctx, o.Deadline)
 	a.registration.cancel = cancel
-	a.registration.state = shared.M{"ok": true, "id": id, "status": "preparing", "target": o.Count, "workers": o.Workers, "attempted": 0, "completed": 0, "imported": 0, "skipped": 0, "failed": 0, "started_at": shared.NowMS(), "results": []any{}}
+	a.registration.state = shared.M{"ok": true, "id": id, "status": "preparing", "target": o.Count, "workers": o.Workers, "attempted": 0, "completed": 0, "imported": 0, "skipped": 0, "failed": 0, "started_at": shared.NowMS(), "results": []registrationAttempt{}}
 	a.background(func() { a.runRegistration(ctx, cancel, id, o) })
-	return shared.Clone(a.registration.state), 202, nil
+	return maps.Clone(a.registration.state), 202, nil
 }
 
 func (a *App) runRegistration(ctx context.Context, cancel context.CancelFunc, id string, o registrationOptions) {
@@ -263,7 +265,7 @@ func (a *App) runRegistration(ctx context.Context, cancel context.CancelFunc, id
 		if result.ExitCode != 0 {
 			state["failed"] = int(shared.Integer(state["failed"])) + 1
 		}
-		state["results"] = append(shared.Arr(state["results"]), shared.Obj(shared.Parse(shared.JSON(result), nil)))
+		state["results"] = append(state["results"].([]registrationAttempt), result)
 		a.registration.mu.Unlock()
 	}
 	for {

@@ -24,6 +24,11 @@ type accountState struct {
 	BusyBackoffStep int
 	QuotaExhausted  bool
 	exhaustedModels map[string]bool
+
+	// Only dispatch uses these fields, under scheduleMu. Account deletion
+	// drops the entry together with the rest of the scheduling state.
+	jwtCiphertext string
+	jwtExpiresAt  int64
 }
 
 func (s *accountState) quotaBlocked(model string) bool {
@@ -74,6 +79,7 @@ func isThrottle(f *fault.Failure) bool {
 type schedulingAccount struct {
 	row           shared.M
 	id            string
+	state         *accountState
 	jwtExpiresAt  int64
 	cardExpiresAt int64
 	// Decoded on first use during the dispatch pass.
@@ -103,6 +109,18 @@ type schedulingCandidate struct {
 type eligibleSchedulingPool struct {
 	group    shared.M
 	accounts []schedulingCandidate
+}
+
+type schedulingSnapshot struct {
+	pools    []schedulingPool
+	err      error
+	expiryAt int64
+	byModel  map[string]*schedulingCandidates
+}
+
+type schedulingCandidates struct {
+	pools   []eligibleSchedulingPool
+	poolKey string
 }
 
 type poolRecoveryLease struct {
@@ -180,16 +198,39 @@ func (a *App) schedulingPools(groupOrder string) ([]schedulingPool, error) {
 	const columns = "a.id,a.family,a.enc_tokens,a.device_mid,a.proxy_url,a.fail_streak,a.capabilities,a.card_expires_at,a.last_balance"
 	pools, err := a.accountPools(a.ctx, groupOrder, columns)
 	for _, pool := range pools {
+		// Deletion takes scheduleMu, so these pointers remain valid throughout
+		// the pass. Release mu before decoding any credentials.
+		a.mu.Lock()
 		for i := range pool.accounts {
 			account := &pool.accounts[i]
-			// Only a known expiry filters a candidate. Dispatch re-reads the current
-			// credential and reports a missing or malformed token for this account.
-			token, _ := a.decodeInferenceJWT(shared.Str(account.row["enc_tokens"]))
-			account.jwtExpiresAt = accountdata.JwtExpiresAt(token)
+			account.state = a.state(account.id)
+		}
+		a.mu.Unlock()
+		for i := range pool.accounts {
+			account := &pool.accounts[i]
+			account.jwtExpiresAt = a.schedulingJWTExpiry(account)
 			account.cardExpiresAt = shared.Integer(account.row["card_expires_at"])
 		}
 	}
 	return pools, err
+}
+
+// Only a known expiry filters a candidate. Dispatch still reads and validates
+// the live credential before sending. Never retain a legacy plaintext JWT.
+func (a *App) schedulingJWTExpiry(account *schedulingAccount) int64 {
+	stored, _ := storedInferenceJWT(shared.Str(account.row["enc_tokens"]))
+	state := account.state
+	if stored != "" && stored == state.jwtCiphertext {
+		return state.jwtExpiresAt
+	}
+	token, failure := a.decryptInferenceJWT(stored)
+	expiry := accountdata.JwtExpiresAt(token)
+	if failure == nil && strings.HasPrefix(stored, "enc:v1:") {
+		state.jwtCiphertext, state.jwtExpiresAt = stored, expiry
+	} else {
+		state.jwtCiphertext, state.jwtExpiresAt = "", 0
+	}
+	return expiry
 }
 
 func (a *App) eligibleSchedulingPools(snapshot []schedulingPool, model string, now, minWindow int64) []eligibleSchedulingPool {
@@ -256,12 +297,30 @@ func nextSchedulingExpiry(pools []schedulingPool, now, minWindow int64) int64 {
 	return next
 }
 
-func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot []schedulingPool, minWindow int64) (assignment accountAssignment, upstreamBusy bool) {
+func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot *schedulingSnapshot, minWindow int64) (assignment accountAssignment, upstreamBusy bool) {
 	now := shared.NowMS()
-	pools := a.eligibleSchedulingPools(snapshot, o.Model, now, minWindow)
+	if snapshot.expiryAt > 0 && now >= snapshot.expiryAt {
+		// A time boundary can change eligibility for every model in the group.
+		// Keep the group keys and recompute candidates lazily.
+		for _, cached := range snapshot.byModel {
+			cached.pools = nil
+		}
+		snapshot.expiryAt = nextSchedulingExpiry(snapshot.pools, now, minWindow)
+	}
+	candidates := snapshot.byModel[o.Model]
+	if candidates == nil {
+		candidates = &schedulingCandidates{}
+		if snapshot.byModel != nil {
+			snapshot.byModel[o.Model] = candidates
+		}
+	}
+	if candidates.pools == nil {
+		candidates.pools = a.eligibleSchedulingPools(snapshot.pools, o.Model, now, minWindow)
+	}
+	pools := candidates.pools
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	poolKey, poolCooldown := a.accountPoolCooldownLocked(pools, o.Model)
+	poolKey, poolCooldown := a.accountPoolCooldownLocked(candidates, o.Model)
 	if o.Recovery != nil && o.Recovery.key != poolKey {
 		a.releasePoolRecoveryLocked(o.Recovery)
 	}
@@ -279,7 +338,7 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 		for _, pool := range pools {
 			for _, c := range pool.accounts {
 				id := c.id
-				if !a.state(id).quotaBlocked(o.Model) {
+				if !c.state.quotaBlocked(o.Model) {
 					eligible[id] = true
 					if _, exists := round.checked[id]; !exists {
 						round.checked[id] = false
@@ -311,7 +370,7 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 		policy := shared.Str(p.group["policy"])
 		urgentWindow := int64(shared.Num(shared.Fallback(p.group["urgent_window_min"], 180)) * 60000)
 		preferred := func(x, y *schedulingCandidate) bool {
-			xs, ys := a.state(x.id), a.state(y.id)
+			xs, ys := x.state, y.state
 			if poolCooldown != nil {
 				return xs.LastUsed < ys.LastUsed
 			}
@@ -350,18 +409,29 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 		var picked *schedulingCandidate
 		for i := range p.accounts {
 			c := &p.accounts[i]
-			s := a.state(c.id)
+			s := c.state
 			if s.quotaBlocked(o.Model) || poolCooldown != nil && poolCooldown.recovery.checked[c.id] {
 				continue
 			}
 			if excluded[c.id] {
 				continue
 			}
+			// A busy deadline can overlap a cooldown. Expired probes still
+			// in flight wake the queue on admission or release.
+			if s.BusyUntil > now && (assignment.busyUntil == 0 || s.BusyUntil < assignment.busyUntil) {
+				assignment.busyUntil = s.BusyUntil
+			}
 			// One account must clear every applicable restriction. Across
 			// eligible accounts only the earliest such recovery matters.
 			var blocked *upstreamCooldown
 			var blockedWait time.Duration
-			for _, entry := range []*upstreamCooldown{a.upstreamCooldowns[a.accountCooldownKey(c.id)], a.upstreamCooldowns[a.modelCooldownKey(c.id, o.Model)], o.Throttle.accounts[c.id]} {
+			var accountLimit, modelLimit *upstreamCooldown
+			if len(a.upstreamCooldowns) > 0 {
+				key := a.accountCooldownKey(c.id)
+				accountLimit = a.upstreamCooldowns[key]
+				modelLimit = a.upstreamCooldowns[modelCooldownKey(key, o.Model)]
+			}
+			for _, entry := range []*upstreamCooldown{accountLimit, modelLimit, o.Throttle.accounts[c.id]} {
 				if entry != nil && (time.Now().Before(entry.until) || entry.probing) {
 					if delay := entry.retryAfter(); blocked == nil || delay > blockedWait {
 						blocked, blockedWait = entry, delay
@@ -387,7 +457,7 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 			}
 		}
 		if picked != nil {
-			state := a.state(picked.id)
+			state := picked.state
 			state.Inflight++
 			assigned := maps.Clone(picked.row)
 			assigned["_busy_generation"] = state.BusyGeneration
@@ -401,7 +471,7 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 			}
 			assignment.account = assigned
 			if o.Sticky > 0 {
-				migrate := binding != nil && binding.account != picked.id && stickyOwnerUnavailable(snapshot, binding.account, o, now)
+				migrate := binding != nil && binding.account != picked.id && stickyOwnerUnavailable(snapshot.pools, binding.account, o, now)
 				assignment.binding = a.sticky.reserve(o.Affinity, picked.id, binding, migrate)
 			}
 			return assignment, upstreamBusy
@@ -418,24 +488,23 @@ func (a *App) selectAccount(o inferOptions, excluded map[string]bool, snapshot [
 
 func (a *App) accountCooldownKey(id string) string { return "account|" + a.origin + "|" + id }
 
-func (a *App) modelCooldownKey(id, model string) string {
-	return a.accountCooldownKey(id) + "|model|" + strings.ToLower(model)
+func modelCooldownKey(accountKey, model string) string {
+	return accountKey + "|model|" + strings.ToLower(model)
 }
 
-// Pool identity is the authorized group set and model, independent of API key
-// and ordering. Quota/card expiry must not reset a pool's backoff progression.
 // Call with a.mu held, after the scheduler's ordinary eligibility filters.
-func (a *App) accountPoolCooldownLocked(pools []eligibleSchedulingPool, model string) (string, *upstreamCooldown) {
-	groups := make([]string, 0, len(pools))
+func (a *App) accountPoolCooldownLocked(candidates *schedulingCandidates, model string) (string, *upstreamCooldown) {
+	if len(a.upstreamCooldowns) == 0 {
+		return "", nil
+	}
 	eligible := 0
 	allBlocked := true
 	recovered := false
 	var until time.Time
-	for _, pool := range pools {
-		groups = append(groups, shared.Str(pool.group["id"]))
+	for _, pool := range candidates.pools {
 		for _, c := range pool.accounts {
 			id := c.id
-			if a.state(id).quotaBlocked(model) {
+			if c.state.quotaBlocked(model) {
 				continue
 			}
 			eligible++
@@ -453,8 +522,17 @@ func (a *App) accountPoolCooldownLocked(pools []eligibleSchedulingPool, model st
 	if eligible == 0 {
 		return "", nil
 	}
-	sort.Strings(groups)
-	key := "inference-pool|" + a.origin + "|" + shared.JSONHash([]any{strings.ToLower(model), groups})
+	if candidates.poolKey == "" {
+		// Pool identity follows the authorized group set, including empty
+		// groups. Changes to quota, card expiry or order must not reset backoff.
+		groups := make([]string, 0, len(candidates.pools))
+		for _, pool := range candidates.pools {
+			groups = append(groups, shared.Str(pool.group["id"]))
+		}
+		sort.Strings(groups)
+		candidates.poolKey = "inference-pool|" + a.origin + "|" + shared.JSONHash([]any{strings.ToLower(model), groups})
+	}
+	key := candidates.poolKey
 	entry := a.upstreamCooldowns[key]
 	if entry != nil && recovered {
 		// A recovered or newly added account is usable even when the pool's
@@ -481,7 +559,7 @@ func (a *App) releasePoolRecoveryLocked(lease *poolRecoveryLease) {
 	entry := a.upstreamCooldowns[lease.key]
 	if entry != nil && entry.generation == lease.generation && entry.recovery != nil && entry.recovery.owner == lease {
 		entry.recovery.owner, entry.probing = nil, false
-		a.notifyAvailableLocked()
+		a.notifyAvailable()
 	}
 	lease.key, lease.generation = "", 0
 }

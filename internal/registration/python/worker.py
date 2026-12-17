@@ -22,10 +22,15 @@ def main():
     if options.get("network") == "url" and not os.environ.get("ZAI_PROXY_URL", "").strip():
         raise ValueError("network=url 需要 proxy_url 或注册配置中的 ZAI_PROXY_URL")
     # Fail before creating a mailbox if a prepared client has become unavailable.
-    import playwright.async_api
-    import requests
-    import numpy
-    from PIL import Image
+    from zcode_app.exit_codes import RUNTIME_DEPENDENCY_MISSING
+    try:
+        import playwright.async_api
+        import requests
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("playwright", "playwright.async_api", "requests"):
+            raise
+        print(f"注册运行环境依赖缺失: {exc}", file=sys.stderr)
+        return RUNTIME_DEPENDENCY_MISSING
     from zcode_app.workflow import register
     from zcode_app.storage.paths import RUNS_DIR
     from zcode_app.storage.runs import RunWorkspace

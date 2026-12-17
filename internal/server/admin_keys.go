@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 
-	accountdata "zcode2api/internal/account"
 	settings "zcode2api/internal/config"
 	"zcode2api/internal/fault"
 	wire "zcode2api/internal/protocol"
@@ -151,18 +150,18 @@ func (a *App) listKeys() ([]any, error) {
 	return rows, nil
 }
 
-func (a *App) apiKeyEncryptionKey() string {
-	mac := hmac.New(sha256.New, []byte(a.secret))
+func apiKeyEncryptionKey(secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte("zcode2api/api-key-secret/v1"))
 	return string(mac.Sum(nil))
 }
 
 func (a *App) newKeySecret() (secret, encrypted string, err error) {
-	if a.secret == "" {
+	if a.apiKeys == nil {
 		return "", "", errors.New("服务端主密钥不可用")
 	}
 	secret = "zk2-" + shared.Random(20)
-	encrypted, err = accountdata.Encrypt(secret, a.apiKeyEncryptionKey())
+	encrypted, err = a.apiKeys.Encrypt(secret)
 	if err != nil {
 		return "", "", errors.New("无法加密 API 密钥")
 	}
@@ -253,9 +252,12 @@ func (a *App) revealKey(ctx context.Context, id string) (any, int, error) {
 	if !encrypted.Valid {
 		return shared.M{"ok": false, "code": "key_not_recoverable", "error": "这把历史密钥仅保存了哈希，无法复制。"}, http.StatusConflict, nil
 	}
-	secret, err := accountdata.Decrypt(encrypted.String, a.apiKeyEncryptionKey())
+	if a.apiKeys == nil {
+		return adminError(http.StatusConflict, "无法解密此密钥，请检查服务端主密钥")
+	}
+	secret, err := a.apiKeys.Decrypt(encrypted.String)
 	// The credential helper also accepts legacy plaintext. Require ciphertext and a matching gateway hash.
-	if a.secret == "" || err != nil || secret == encrypted.String || shared.Hash(secret) != hash {
+	if err != nil || secret == encrypted.String || shared.Hash(secret) != hash {
 		return adminError(http.StatusConflict, "无法解密此密钥，请检查服务端主密钥")
 	}
 	return shared.M{"ok": true, "secret": secret}, http.StatusOK, nil

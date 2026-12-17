@@ -56,21 +56,28 @@ func (a *App) gatewayKey(ctx context.Context, hash, accountID string, chain []an
 	return shared.Obj(rows[0]), nil
 }
 
-func (a *App) authenticate(r *http.Request) (shared.M, *fault.Failure) {
+type gatewayIdentity struct {
+	Key         shared.M
+	KeyHash, IP string
+}
+
+func (a *App) authenticate(r *http.Request) (gatewayIdentity, *fault.Failure) {
 	secret := bearer(r)
 	if secret == "" {
-		return nil, keyDenied(401, "invalid_api_key", "缺少 API 密钥")
+		return gatewayIdentity{}, keyDenied(401, "invalid_api_key", "缺少 API 密钥")
 	}
-	k, failure := a.authorizedKey(r.Context(), shared.Hash(secret), a.ip(r), "", nil)
+	identity := gatewayIdentity{KeyHash: shared.Hash(secret), IP: a.ip(r)}
+	k, failure := a.authorizedKey(r.Context(), identity.KeyHash, identity.IP, "", nil)
 	if failure != nil {
-		return nil, failure
+		return gatewayIdentity{}, failure
 	}
 	now := shared.NowMS()
 	cutoff := now - apiKeyLastUsedInterval.Milliseconds()
 	if k["last_used_at"] == nil || shared.Integer(k["last_used_at"]) <= cutoff {
 		_ = a.exec("UPDATE keys SET last_used_at=? WHERE id=? AND (last_used_at IS NULL OR last_used_at<=?)", now, k["id"], cutoff)
 	}
-	return k, nil
+	identity.Key = k
+	return identity, nil
 }
 
 func keyDenied(status int, code, message string) *fault.Failure {

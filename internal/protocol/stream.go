@@ -103,9 +103,10 @@ func (s *Stream) chunk(delta shared.M, finish any) {
 }
 
 func (s *Stream) event(typ string, data shared.M) {
-	m := shared.Merge(shared.M{"type": typ, "sequence_number": s.sequence}, data)
+	// Each event owns its envelope. Nested response and item objects are shared.
+	data["type"], data["sequence_number"] = typ, s.sequence
 	s.sequence++
-	s.write("event: " + typ + "\ndata: " + shared.JSON(m) + "\n\n")
+	s.write("event: " + typ + "\ndata: " + shared.JSON(data) + "\n\n")
 }
 
 func (s *Stream) publishChatCall(e Event) {
@@ -117,6 +118,10 @@ func (s *Stream) publishChatCall(e Event) {
 }
 
 func (s *Stream) OnEvent(e Event) error {
+	// Native streams publish the raw frame after its parsed events are validated.
+	if s.protocol == "anthropic" && e.Type != "native_event" {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.terminal {
@@ -129,9 +134,7 @@ func (s *Stream) OnEvent(e Event) error {
 		s.start()
 	}
 	if s.protocol == "anthropic" {
-		if e.Type == "native_event" {
-			s.write(e.Frame.Raw)
-		}
+		s.write(e.Frame.Raw)
 		return s.writeError
 	}
 	if s.responses != nil {

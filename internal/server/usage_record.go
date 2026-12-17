@@ -9,13 +9,14 @@ import (
 )
 
 type requestTiming struct {
-	start, preparing, sent    time.Time
-	prepare, queue, retry     time.Duration
-	upstreamFirst             *int64
-	first, reason, text, last *int64
-	attemptTrace              []attemptTrace
-	attemptSteps              int
-	logID, loggedMS           int64
+	start, preparing, sent time.Time
+	prepare, queue, retry  time.Duration
+	upstreamFirst          *int64
+	first, reason, text    *int64
+	last                   int64
+	attemptTrace           []attemptTrace
+	attemptSteps           int
+	logID, loggedMS        int64
 }
 
 type attemptTrace struct {
@@ -48,18 +49,16 @@ func (t *requestTiming) finishStep(step attemptTrace, failure *fault.Failure) {
 }
 
 func (t *requestTiming) observeOutput(kind string) {
-	v := time.Since(t.start).Milliseconds()
+	t.last = time.Since(t.start).Milliseconds()
 	if t.first == nil {
-		t.first = &v
-		upstream := time.Since(t.sent).Milliseconds()
-		t.upstreamFirst = &upstream
+		t.first = new(t.last)
+		t.upstreamFirst = new(time.Since(t.sent).Milliseconds())
 	}
-	t.last = &v
 	if kind == "reasoning_delta" && t.reason == nil {
-		t.reason = &v
+		t.reason = new(t.last)
 	}
 	if kind == "text_delta" && t.text == nil {
-		t.text = &v
+		t.text = new(t.last)
 	}
 }
 
@@ -72,7 +71,7 @@ func (t *requestTiming) snapshot() shared.M {
 	}
 	var generation any
 	if t.first != nil {
-		generation = *t.last - *t.first
+		generation = t.last - *t.first
 	}
 	return shared.M{"origin": "gateway_entry", "prepare_ms": t.prepare.Milliseconds(), "queue_ms": t.queue.Milliseconds(), "retry_ms": t.retry.Milliseconds(), "ttft_ms": value(t.first), "upstream_ttft_ms": value(t.upstreamFirst), "first_reasoning_ms": value(t.reason), "first_text_ms": value(t.text), "generation_ms": generation, "total_ms": time.Since(t.start).Milliseconds()}
 }
@@ -120,7 +119,7 @@ func (a *App) logUsage(o inferOptions, r *wire.Result, f *fault.Failure, account
 				logCode = "upstream_output_limit"
 			}
 			diagnostic["stop_reason"] = r.FinishReason
-			diagnostic["has_output_text"], diagnostic["has_reasoning_text"] = r.Text != "", r.Reasoning != ""
+			diagnostic["has_output_text"], diagnostic["has_reasoning_text"] = r.HasText, r.HasReasoning
 			if len(r.IncompleteCalls) != 0 {
 				diagnostic["incomplete_tool_calls"] = len(r.IncompleteCalls)
 			}
@@ -160,9 +159,18 @@ func (a *App) logUsage(o inferOptions, r *wire.Result, f *fault.Failure, account
 	timings := o.Timing.snapshot()
 	o.Timing.loggedMS = shared.Integer(timings["total_ms"])
 	total := wire.CountedTokens(u)
-	const insert = `INSERT INTO usage_log(request_id,ts,key_id,client_ip,account_id,family,model,reasoning_level,stream,attempt_count,rotated_accounts,status,error_code,error_message,ttft_ms,total_ms,tokens_in,tokens_out,tokens_reasoning,cache_read,cache_write,prompt_hash,timings,trace_id,error_detail,attempt_usage,tokens_total)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-	args := []any{o.ID, shared.NowMS(), o.Key["id"], o.IP, account["id"], account["family"], o.Model, shared.Nullable(o.Level), shared.Integer(o.Stream), len(attempts), shared.JSON(rotated), status, code, message, timings["ttft_ms"], timings["total_ms"], u["inputTokens"], u["outputTokens"], u["reasoningTokens"], u["cacheReadTokens"], u["cacheWriteTokens"], shared.JSONHash(o.Body)[:12], shared.JSON(timings), shared.Nullable(trace), detail, shared.JSON(attempts), total}
+	const insert = `INSERT INTO usage_log(
+		request_id,ts,key_id,client_ip,account_id,family,model,reasoning_level,stream,
+		attempt_count,rotated_accounts,status,error_code,error_message,ttft_ms,total_ms,
+		tokens_in,tokens_out,tokens_reasoning,cache_read,cache_write,
+		timings,trace_id,error_detail,attempt_usage,tokens_total)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	args := []any{
+		o.ID, shared.NowMS(), o.Key["id"], o.IP, account["id"], account["family"], o.Model, shared.Nullable(o.Level), shared.Integer(o.Stream),
+		len(attempts), shared.JSON(rotated), status, code, message, timings["ttft_ms"], timings["total_ms"],
+		u["inputTokens"], u["outputTokens"], u["reasoningTokens"], u["cacheReadTokens"], u["cacheWriteTokens"],
+		shared.JSON(timings), shared.Nullable(trace), detail, shared.JSON(attempts), total,
+	}
 	if total == nil {
 		row, err := a.db.Exec(insert, args...)
 		if err == nil {

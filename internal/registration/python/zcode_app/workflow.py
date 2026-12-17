@@ -3,13 +3,15 @@ import asyncio
 import os
 import shutil
 import time
+import traceback
 from dataclasses import asdict, dataclass
 
 from .mail.service import MailService
 from .proxy.connection import connect
 from .storage.accounts import save_account
 from .storage.files import write_json
-from .browser.session import RegistrationBrowserError
+from .browser.session import RegistrationBridgeError, RegistrationBrowserError
+from .exit_codes import RESULT_WRITE_FAILED
 
 
 @dataclass
@@ -30,6 +32,9 @@ def _finish(result, workspace, started):
     result.elapsed_seconds = round(time.monotonic() - started, 2)
     try:
         write_json(workspace.result_file, result.to_dict())
+    except OSError:
+        traceback.print_exc()
+        raise SystemExit(RESULT_WRITE_FAILED)
     finally:
         if workspace.profile.is_dir():
             shutil.rmtree(workspace.profile, ignore_errors=True)
@@ -86,7 +91,18 @@ async def register(settings, workspace):
         result.exit_code = 130
         result.error = "用户中断"
         raise
-    except (ImportError, RegistrationBrowserError) as exc:
+    except RegistrationBridgeError as exc:
+        result.exit_code = 1
+        result.stop_scope = "job"
+        result.error = str(exc)
+        print(result.error)
+    except ImportError:
+        traceback.print_exc()
+        result.exit_code = 1
+        result.stop_scope = "job"
+        result.error = "注册模块导入失败，请查看日志"
+        print(result.error)
+    except RegistrationBrowserError as exc:
         result.exit_code = 2
         result.stop_scope = "batch"
         result.error = f"注册运行环境不可用: {exc}"

@@ -29,6 +29,12 @@ type upstreamRequestScope struct {
 	inference                                  bool
 }
 
+// Keep a cleared generation only while older requests can still report it.
+type cooldownEpoch struct {
+	generation uint64
+	users      int
+}
+
 // Cap locally computed delays while honoring longer upstream Retry-After values.
 const localCooldownLimit = time.Minute
 
@@ -61,7 +67,7 @@ func (entry *upstreamCooldown) refusal() *fault.Failure {
 
 // Call with a.mu held. Only the admitted generation can advance the backoff.
 func (a *App) recordUpstreamCooldownLocked(key string, generation uint64, failure *fault.Failure, base time.Duration, inference bool) {
-	if a.cooldownEpochs[key] != generation {
+	if a.cooldownEpochs[key].generation != generation {
 		if entry := a.upstreamCooldowns[key]; entry != nil {
 			// A real later Retry-After can extend a deadline, but never the step.
 			if until := time.Now().Add(failure.RetryAfter); until.After(entry.until) {
@@ -94,31 +100,30 @@ func (a *App) recordUpstreamCooldownLocked(key string, generation uint64, failur
 
 func (a *App) advanceCooldownEpochLocked(key string) uint64 {
 	if a.cooldownEpochs == nil {
-		a.cooldownEpochs = map[string]uint64{}
+		a.cooldownEpochs = make(map[string]cooldownEpoch)
 	}
 	a.cooldownGeneration++
-	a.cooldownEpochs[key] = a.cooldownGeneration
+	epoch := a.cooldownEpochs[key]
+	epoch.generation = a.cooldownGeneration
+	a.cooldownEpochs[key] = epoch
 	return a.cooldownGeneration
 }
 
 func (a *App) clearUpstreamCooldownLocked(key string) {
 	delete(a.upstreamCooldowns, key)
-	a.advanceCooldownEpochLocked(key)
+	if a.cooldownEpochs[key].users == 0 {
+		delete(a.cooldownEpochs, key)
+	} else {
+		a.advanceCooldownEpochLocked(key)
+	}
 	a.persistUpstreamCooldownLocked(key)
 }
 
 func (a *App) persistUpstreamCooldownLocked(key string) {
-	if a.db == nil {
-		return
-	}
-	var err error
 	if entry := a.upstreamCooldowns[key]; entry != nil {
-		err = a.exec("INSERT OR REPLACE INTO upstream_cooldowns(scope,until_ms,failures,kind,code,verify_code,inference) VALUES(?,?,?,?,?,?,?)", key, entry.until.UnixMilli(), entry.failures, entry.failure.Kind, entry.failure.Code, entry.failure.VerifyCode, shared.Integer(entry.inference))
+		a.queueCooldownWrite(key, "INSERT OR REPLACE INTO upstream_cooldowns(scope,until_ms,failures,kind,code,verify_code,inference) VALUES(?,?,?,?,?,?,?)", key, entry.until.UnixMilli(), entry.failures, entry.failure.Kind, entry.failure.Code, entry.failure.VerifyCode, shared.Integer(entry.inference))
 	} else {
-		err = a.exec("DELETE FROM upstream_cooldowns WHERE scope=?", key)
-	}
-	if err != nil && a.log != nil {
-		a.log.Printf("保存上游冷却状态失败: %v", err)
+		a.queueCooldownWrite(key, "DELETE FROM upstream_cooldowns WHERE scope=?", key)
 	}
 }
 
@@ -149,18 +154,16 @@ func (s upstreamRequestScope) keys() []string {
 }
 
 func (a *App) upstreamScope(ctx context.Context, account shared.M, target string, authenticated bool) upstreamRequestScope {
-	origin := strings.TrimRight(target, "/")
-	if parsed, err := url.Parse(target); err == nil && parsed.Host != "" {
-		origin = strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+	origin := a.origin
+	if target != origin && !strings.HasPrefix(target, origin+"/") {
+		origin = strings.TrimRight(target, "/")
+		if parsed, err := url.Parse(target); err == nil && parsed.Host != "" {
+			origin = strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+		}
 	}
-	exit := routing.SelectedProxy(ctx)
-	if selection, ok := ctx.Value(routing.ProxySelectionKey{}).(routing.ProxySelection); ok {
-		// Managed proxy ports change on restart; the node identity does not.
-		exit = "pool|" + selection.Identity
-	}
-	scope := upstreamRequestScope{exit: "exit|" + origin + "|" + shared.Hash(exit)}
-	if authenticated && shared.Str(account["id"]) != "" {
-		scope.account = "account|" + origin + "|" + shared.Str(account["id"])
+	scope := upstreamRequestScope{exit: "exit|" + origin + "|" + routing.ExitHash(ctx)}
+	if id := shared.Str(account["id"]); authenticated && id != "" {
+		scope.account = "account|" + origin + "|" + id
 		if device := shared.Str(account["device_mid"]); device != "" {
 			scope.device = "device|" + origin + "|" + shared.Hash(device)
 		}
@@ -168,8 +171,7 @@ func (a *App) upstreamScope(ctx context.Context, account shared.M, target string
 	return scope
 }
 
-func (a *App) captchaRequestScope(ctx context.Context, account, scene shared.M) upstreamRequestScope {
-	scope := a.upstreamScope(ctx, account, a.origin, true)
+func (a *App) captchaRequestScope(scope upstreamRequestScope, scene shared.M) upstreamRequestScope {
 	identity := shared.Str(scene["region"]) + "|" + shared.Str(scene["prefix"])
 	// The SDK does not receive account.device_mid. Its device restriction must
 	// not be attributed to that unrelated account header or escaped by a route change.
@@ -186,7 +188,7 @@ type upstreamAdmission struct {
 	inference   bool
 }
 
-// Nested SDK/config calls inherit admission from the enclosing inference call.
+// Nested SDK/config calls inherit admission from the enclosing claim.
 // A newer refusal invalidates that admission; an older success cannot clear it.
 func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestScope) (context.Context, func(*fault.Failure), *fault.Failure) {
 	if ctx.Err() != nil {
@@ -224,9 +226,15 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 			return ctx, func(*fault.Failure) {}, failure
 		}
 	}
+	if a.cooldownEpochs == nil {
+		a.cooldownEpochs = make(map[string]cooldownEpoch)
+	}
 	for _, key := range keys {
 		entry := a.upstreamCooldowns[key]
-		generation := a.cooldownEpochs[key]
+		epoch := a.cooldownEpochs[key]
+		epoch.users++
+		a.cooldownEpochs[key] = epoch
+		generation := epoch.generation
 		if entry != nil {
 			generation = entry.generation
 			if inherited, exists := admitted.generations[key]; !exists || inherited != generation {
@@ -247,11 +255,11 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 			fault.Classify(failure)
 		}
 		a.mu.Lock()
-		pauseKey := ""
+		invalidateKey := ""
 		defer func() {
 			a.mu.Unlock()
-			if pauseKey != "" {
-				a.pauseCaptchaPrefetch(pauseKey)
+			if invalidateKey != "" {
+				a.invalidateCaptchaSessions(invalidateKey)
 			}
 		}()
 		if done {
@@ -260,7 +268,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 		done = true
 		cooldownChanged := len(probes) > 0
 		if failure != nil && failure.Kind == "auth" {
-			pauseKey = scope.account
+			invalidateKey = scope.account
 		}
 		if failure != nil && !failure.CooldownRecorded && !failure.LocalOnly {
 			key := ""
@@ -295,7 +303,7 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 				cooldownChanged = true
 				failure.SharedRestriction = key != scope.account && key != scope.model
 				if key != scope.model {
-					pauseKey = key
+					invalidateKey = key
 				}
 				a.recordUpstreamCooldownLocked(key, admitted.generations[key], failure, delay, admitted.inference && failure.Kind == "account_risk")
 			}
@@ -316,10 +324,19 @@ func (a *App) beginUpstreamRequest(ctx context.Context, scope upstreamRequestSco
 				}
 			}
 		}
+		for _, key := range keys {
+			epoch := a.cooldownEpochs[key]
+			epoch.users--
+			if epoch.users == 0 && a.upstreamCooldowns[key] == nil {
+				delete(a.cooldownEpochs, key)
+			} else {
+				a.cooldownEpochs[key] = epoch
+			}
+		}
 		// The inference slot release wakes dispatch after account health and
 		// sticky state have been published, including failures before model I/O.
 		if !admitted.inference && cooldownChanged {
-			a.notifyAvailableLocked()
+			a.notifyAvailable()
 		}
 	}
 	return context.WithValue(ctx, upstreamAdmissionKey{}, admitted), finish, nil

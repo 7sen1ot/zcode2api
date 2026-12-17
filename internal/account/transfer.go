@@ -124,6 +124,16 @@ func DecodeImport(value any) (TransferFile, error) {
 	var file TransferFile
 	var data []byte
 	switch raw := value.(type) {
+	case json.RawMessage:
+		data = raw
+		if len(raw) > 0 && raw[0] == '"' {
+			// Older clients send the entire file as a JSON string.
+			var text string
+			if json.Unmarshal(raw, &text) != nil {
+				return file, fmt.Errorf("账号文件必须是有效的 JSON 对象")
+			}
+			data = []byte(text)
+		}
 	case []byte:
 		data = raw
 	case string:
@@ -131,13 +141,24 @@ func DecodeImport(value any) (TransferFile, error) {
 	default:
 		data = shared.JSONBytes(raw)
 	}
-	data = bytes.TrimPrefix(data, []byte("\ufeff"))
+	data = shared.TrimJSONBOM(data)
+	// TransferFile writes "format" first. Decode these exports directly.
+	// For other field orders, distinguish the exact "format" key from
+	// Magpie before Go's case-insensitive struct decoder runs.
+	native := bytes.HasPrefix(bytes.TrimSpace(data), []byte(`{"format"`))
 	var document map[string]json.RawMessage
-	if json.Unmarshal(data, &document) != nil || document == nil {
-		return file, fmt.Errorf("账号文件必须是有效的 JSON 对象")
+	if !native {
+		if json.Unmarshal(data, &document) != nil || document == nil {
+			return file, fmt.Errorf("账号文件必须是有效的 JSON 对象")
+		}
+		_, native = document["format"]
 	}
-	if _, native := document["format"]; native {
-		if json.Unmarshal(data, &file) != nil || file.Format != TransferFormat || file.Version != TransferVersion {
+	if native {
+		err := json.Unmarshal(data, &file)
+		if _, invalid := err.(*json.SyntaxError); invalid {
+			return file, fmt.Errorf("账号文件必须是有效的 JSON 对象")
+		}
+		if err != nil || file.Format != TransferFormat || file.Version != TransferVersion {
 			return file, fmt.Errorf("账号文件格式或版本不支持")
 		}
 		return file, nil

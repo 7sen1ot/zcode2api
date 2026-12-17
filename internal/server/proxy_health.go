@@ -12,11 +12,6 @@ import (
 	"zcode2api/internal/shared"
 )
 
-type proxyProbeScope struct {
-	key        string
-	generation uint64
-}
-
 type proxyProbeResult struct {
 	verdict       string
 	retryAfter    time.Duration
@@ -28,20 +23,14 @@ func (a *App) startProxyHealthProbes() {
 		a.background(func() {
 			for a.ctx.Err() == nil {
 				// Install cancellation before settings can replace this configuration.
-				a.configMu.RLock()
-				options := shared.Merge(routing.ProxyDefaults(), shared.Obj(a.cfg["outbound_proxy"]))
-				active := shared.Truth(options["enabled"]) && options["source"] == "manual"
 				ctx, cancel := context.WithCancel(a.ctx)
 				a.proxies.mu.Lock()
-				if active {
-					a.proxies.configureLocked(options, routing.ManualProxyEndpoints(shared.Arr(options["urls"])))
-				}
-				scope := proxyProbeScope{a.proxies.key, a.proxies.generation}
+				generation, endpoints := a.proxies.generation, a.proxies.endpoints
+				manual := a.proxies.options["source"] == "manual"
 				a.proxies.probeCancel = cancel
 				a.proxies.mu.Unlock()
-				a.configMu.RUnlock()
-				if active {
-					a.probeManualExits(ctx, options, scope)
+				if manual && len(endpoints) > 0 {
+					a.probeManualExits(ctx, endpoints, generation)
 				}
 				cancel()
 				timer := time.NewTimer(time.Minute)
@@ -58,13 +47,12 @@ func (a *App) startProxyHealthProbes() {
 	})
 }
 
-func (a *App) probeManualExits(ctx context.Context, options shared.M, scope proxyProbeScope) {
-	endpoints := routing.ManualProxyEndpoints(shared.Arr(options["urls"]))
+func (a *App) probeManualExits(ctx context.Context, endpoints []routing.ProxyEndpoint, generation uint64) {
 	shared.ParallelFor(len(endpoints), 4, func(i int) {
 		endpoint := endpoints[i]
-		if ctx.Err() == nil && routing.ValidProxy(endpoint.URL) {
+		if ctx.Err() == nil {
 			result := a.probeManualExit(ctx, endpoint.URL)
-			a.applyExitVerdict(ctx, scope, endpoint.Identity(), result)
+			a.applyExitVerdict(ctx, generation, endpoint.Identity(), result)
 		}
 	})
 }
@@ -114,27 +102,14 @@ func (a *App) probeProxy(parent context.Context, address string) (int, *fault.Fa
 	return response.StatusCode, fault.UpstreamHTTPFailure(response, body), err
 }
 
-func (a *App) applyExitVerdict(ctx context.Context, scope proxyProbeScope, identity string, result proxyProbeResult) {
+func (a *App) applyExitVerdict(ctx context.Context, generation uint64, identity string, result proxyProbeResult) {
 	if identity == "" || result.verdict == "" || ctx.Err() != nil {
-		return
-	}
-	a.configMu.RLock()
-	defer a.configMu.RUnlock()
-	options := shared.Merge(routing.ProxyDefaults(), shared.Obj(a.cfg["outbound_proxy"]))
-	if !shared.Truth(options["enabled"]) || options["source"] != "manual" || shared.JSONHash(options) != scope.key {
 		return
 	}
 	a.proxies.mu.Lock()
 	defer a.proxies.mu.Unlock()
-	if a.proxies.closing || ctx.Err() != nil || a.proxies.key != scope.key || a.proxies.generation != scope.generation {
-		return
-	}
-	a.proxies.initStateLocked()
-	present := false
-	for _, endpoint := range a.proxies.endpoints {
-		present = present || endpoint.Identity() == identity
-	}
-	if !present {
+	// A generation owns one immutable set of manual endpoints.
+	if a.proxies.closing || ctx.Err() != nil || a.proxies.generation != generation {
 		return
 	}
 	now := time.Now()
@@ -160,15 +135,11 @@ func (a *App) applyExitVerdict(ctx context.Context, scope proxyProbeScope, ident
 		}
 	}
 	if changed {
-		a.persistProxyStateLocked()
+		a.persistProxyStateLocked(identity)
 	}
 }
 
 func (a *App) testOutboundProxies(parent context.Context, options shared.M) (shared.M, error) {
-	if err := routing.ValidateOutboundProxy(options); err != nil {
-		return nil, err
-	}
-	options = shared.Merge(routing.ProxyDefaults(), options)
 	ctx, cancel := a.operationContext(parent, 45*time.Second)
 	defer cancel()
 	endpoints := []routing.ProxyEndpoint{{URL: "", Name: "直连"}}
@@ -228,10 +199,6 @@ func (a *App) testOutboundProxies(parent context.Context, options shared.M) (sha
 
 // Listing a draft does not start Mihomo, select a route or save configuration.
 func (a *App) outboundProxyNodes(ctx context.Context, options shared.M) (shared.M, error) {
-	if err := routing.ValidateOutboundProxy(options); err != nil {
-		return nil, err
-	}
-	options = shared.Merge(routing.ProxyDefaults(), options)
 	var endpoints []routing.ProxyEndpoint
 	protocols := map[string]string{}
 	if options["source"] == "subscription" {
@@ -240,7 +207,7 @@ func (a *App) outboundProxyNodes(ctx context.Context, options shared.M) (shared.
 			return nil, err
 		}
 		for _, node := range nodes {
-			endpoint := routing.ProxyEndpoint{Name: node.Name, ID: node.Identity()}
+			endpoint := routing.ProxyEndpoint{Name: node.Name, ID: node.ID}
 			endpoints = append(endpoints, endpoint)
 			protocols[endpoint.SelectionID()] = strings.ToUpper(shared.Str(node.Config["type"]))
 		}
@@ -249,13 +216,14 @@ func (a *App) outboundProxyNodes(ctx context.Context, options shared.M) (shared.
 	}
 	a.proxies.mu.Lock()
 	defer a.proxies.mu.Unlock()
-	active := a.proxies.key == shared.JSONHash(options)
+	active := sameOptions(options, a.proxies.options)
 	rows := []any{}
 	for _, endpoint := range endpoints {
 		blocked := active && time.Now().Before(a.proxies.blocked[endpoint.Identity()])
 		unavailable := active && time.Now().Before(a.proxies.retryAt[endpoint.Identity()])
+		id := endpoint.SelectionID()
 		rows = append(rows, shared.M{
-			"id": endpoint.SelectionID(), "name": endpoint.Name, "protocol": protocols[endpoint.SelectionID()],
+			"id": id, "name": endpoint.Name, "protocol": protocols[id],
 			"current":     active && endpoint.Identity() == a.proxies.selected && !unavailable && !blocked,
 			"unavailable": unavailable,
 			"blocked":     blocked,

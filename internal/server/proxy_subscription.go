@@ -23,7 +23,6 @@ import (
 )
 
 type managedProxyRuntime struct {
-	key        string
 	endpoints  []routing.ProxyEndpoint
 	expires    time.Time
 	references int
@@ -44,25 +43,52 @@ func (runtime *managedProxyRuntime) alive() bool {
 	}
 }
 
-func (a *App) acquireManagedProxy(ctx context.Context, options shared.M) (*managedProxyRuntime, error) {
+func (a *App) acquireManagedProxy(ctx context.Context, generation uint64) (*managedProxyRuntime, error) {
 	manager := &a.proxies
-	manager.mu.Lock()
-	if manager.closing || ctx.Err() != nil {
+	for {
+		manager.mu.Lock()
+		if manager.closing || ctx.Err() != nil || generation != manager.generation {
+			manager.mu.Unlock()
+			return nil, routing.ProxyFailure("proxy_canceled", "代理准备已取消")
+		}
+		if current := manager.current; current != nil && current.alive() && time.Now().Before(current.expires) {
+			current.references++
+			manager.mu.Unlock()
+			return current, nil
+		}
+		if manager.refreshing == nil {
+			break
+		}
+		ready := manager.refreshing
 		manager.mu.Unlock()
-		return nil, routing.ProxyFailure("proxy_canceled", "代理准备已取消")
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return nil, routing.ProxyFailure("proxy_canceled", "代理准备已取消")
+		}
 	}
-	key := shared.JSONHash(options)
-	current := manager.current
-	if current != nil && current.key == key && current.alive() && time.Now().Before(current.expires) {
-		current.references++
-		manager.mu.Unlock()
-		return current, nil
-	}
+	// Fetch and launch outside the selection lock. Settings can retire this
+	// generation while a refresh is in progress.
+	options := manager.options
+	ready := make(chan struct{})
+	manager.refreshing = ready
+	manager.mu.Unlock()
 	next, err := a.startManagedProxy(ctx, options)
+	manager.mu.Lock()
+	close(ready)
+	if manager.closing || generation != manager.generation {
+		manager.mu.Unlock()
+		if next != nil {
+			next.stop()
+		}
+		return nil, routing.ProxyFailure("proxy_canceled", "代理配置已变更或服务已停止")
+	}
+	manager.refreshing = nil
+	current := manager.current
 	if err != nil {
 		// A transient refresh failure must not discard a working configuration.
 		// Changing the URL/filter/path never silently falls back to an old source.
-		if current != nil && current.key == key && current.alive() {
+		if current != nil && current.alive() && ctx.Err() == nil {
 			current.expires = time.Now().Add(time.Minute)
 			current.references++
 			manager.mu.Unlock()
@@ -71,24 +97,32 @@ func (a *App) acquireManagedProxy(ctx context.Context, options shared.M) (*manag
 		manager.mu.Unlock()
 		return nil, err
 	}
-	next.key, next.references = key, 1
+	next.references = 1
 	manager.current = next
+	a.setProxyEndpointsLocked(next.endpoints, current == nil)
 	if manager.runtimes == nil {
 		manager.runtimes = map[*managedProxyRuntime]bool{}
 	}
 	manager.runtimes[next] = true
-	stop := current != nil && current.references == 0
-	if current != nil {
-		current.retired = true
-		if stop {
-			delete(manager.runtimes, current)
-		}
-	}
+	retired := manager.retireLocked(current)
 	manager.mu.Unlock()
-	if stop {
-		current.stop()
+	if retired != nil {
+		retired.stop()
 	}
 	return next, nil
+}
+
+// Return only runtimes the caller can stop immediately after unlocking.
+func (manager *outboundProxyManager) retireLocked(runtime *managedProxyRuntime) *managedProxyRuntime {
+	if runtime == nil {
+		return nil
+	}
+	runtime.retired = true
+	if runtime.references > 0 {
+		return nil
+	}
+	delete(manager.runtimes, runtime)
+	return runtime
 }
 
 func (a *App) releaseManagedProxy(runtime *managedProxyRuntime) {
@@ -187,7 +221,7 @@ func (a *App) startManagedProxy(ctx context.Context, options shared.M) (*managed
 		// would let the SDK and Go's separate CONNECTs pick different exits.
 		listeners = append(listeners, shared.M{"name": fmt.Sprintf("in-%d", i), "type": "http", "listen": "127.0.0.1", "port": address.Port, "proxy": node.Config["name"]})
 		// Local ports change on refresh; node identity must survive that change.
-		endpoints = append(endpoints, routing.ProxyEndpoint{URL: fmt.Sprintf("http://127.0.0.1:%d", address.Port), Name: node.Name, ID: node.Identity()})
+		endpoints = append(endpoints, routing.ProxyEndpoint{URL: fmt.Sprintf("http://127.0.0.1:%d", address.Port), Name: node.Name, ID: node.ID})
 	}
 	config := shared.M{"allow-lan": false, "mode": "rule", "log-level": "silent", "ipv6": false, "listeners": listeners, "proxies": proxies, "rules": []any{"MATCH,REJECT"}}
 	filename := filepath.Join(directory, "config.json")
@@ -274,16 +308,12 @@ func (a *App) resolveMihomo(configured string) (string, error) {
 	return platform.ResolveExecutable(a.root, configured)
 }
 
-func (a *App) mihomoStatus() shared.M {
-	return a.mihomoStatusForPath(shared.Str(shared.Obj(a.configValue("outbound_proxy"))["mihomo_path"]))
-}
-
+// This lookup only checks the filesystem. Reflect manual installs immediately.
 func (a *App) mihomoStatusForPath(configured string) shared.M {
-	return a.mihomoStatusCache.load(configured, func() (shared.M, bool) {
-		_, supported := routing.LookupMihomoAsset(runtime.GOOS + "/" + runtime.GOARCH)
-		binary, err := a.resolveMihomo(configured)
-		return shared.M{"installed": err == nil, "path": binary, "managed": binary == a.managedMihomoPath(), "version": routing.MihomoVersion, "platform": runtime.GOOS + "/" + runtime.GOARCH, "supported": supported}, true
-	})
+	target := runtime.GOOS + "/" + runtime.GOARCH
+	_, supported := routing.LookupMihomoAsset(target)
+	binary, err := a.resolveMihomo(configured)
+	return shared.M{"installed": err == nil, "path": binary, "managed": binary == a.managedMihomoPath(), "version": routing.MihomoVersion, "platform": target, "supported": supported}
 }
 
 func (a *App) installMihomo(parent context.Context) (shared.M, error) {
@@ -295,7 +325,6 @@ func (a *App) installMihomo(parent context.Context) (shared.M, error) {
 		return nil, fmt.Errorf("Mihomo 正在安装，请稍后检查安装状态")
 	}
 	defer a.mihomoInstallMu.Unlock()
-	defer a.mihomoStatusCache.reset()
 	ctx, cancel := a.operationContext(parent, 3*time.Minute)
 	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()

@@ -12,6 +12,8 @@ import (
 	"zcode2api/internal/shared"
 )
 
+type businessRefreshKey struct{ id, tokens string }
+
 type businessTokenFlight struct {
 	done  chan struct{}
 	token string
@@ -124,10 +126,10 @@ func (a *App) accountBusinessToken(ctx context.Context, account shared.M, reject
 	if valid && ((expiry > shared.NowMS()+120000) || (expiry == 0 && shared.Integer(tokens["business_token_obtained_at"])+300000 > shared.NowMS())) {
 		return token, nil
 	}
-	key := shared.Str(account["id"]) + ":" + shared.Hash(shared.Str(account["enc_tokens"]))
+	key := businessRefreshKey{shared.Str(account["id"]), shared.Str(account["enc_tokens"])}
 	a.mu.Lock()
 	if a.businessRefreshes == nil {
-		a.businessRefreshes = map[string]*businessTokenFlight{}
+		a.businessRefreshes = make(map[businessRefreshKey]*businessTokenFlight)
 	}
 	flight := a.businessRefreshes[key]
 	if flight == nil {
@@ -176,7 +178,7 @@ func (a *App) accountBusinessToken(ctx context.Context, account shared.M, reject
 		if current == nil || current["status"] == "disabled" || !a.sameLoginSession(account, current) {
 			return "", fmt.Errorf("账号登录已变化，请重试")
 		}
-		if flight.token != "" && a.accountTokens(current)["business_token"] != flight.token {
+		if flight.token != "" && a.accountTokens(current, "business_token")["business_token"] != flight.token {
 			return "", fmt.Errorf("业务凭据已更新，请重试")
 		}
 		if flight.token != "" && flight.token == rejected {

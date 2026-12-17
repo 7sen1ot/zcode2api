@@ -14,7 +14,7 @@ const claimDay = (at = Date.now()) => new Date(Number(at) + 8 * 3600000).toISOSt
 let claimResults = { day: '', items: new Map() };
 const claimPhaseLabels = {
   queued: '等待领取…',
-  automatic: '自动验证与领取…',
+  automatic: '验证并领取…',
   config: '读取配置…',
   waiting: '等待验证…',
   preparing: '准备验证…',
@@ -234,13 +234,18 @@ function waitForClaimPage(signal) {
 }
 
 function claimAccountMarkup(preview, account = {}) {
-  return claimablePlans(preview).map(plan => {
+  return preview.plans.map(plan => {
     const name = account.platform_name || account.label || '当前账号';
     const details = preview.stale ? `显示上次有效结果。${preview.error || ''}` : '';
+    const grants = plan.entitlements || [];
+    const items = grants.map(grant => `<div>
+      <strong title="${esc(fmtInt(grant.grant_units))} ${esc(grant.unit_type || 'Token')}">${fmtQuota(grant.grant_units)}<small> ${esc(grant.unit_type || 'Token')}</small></strong>
+      ${clippedText(grant.show_name || grant.meter || '')}
+    </div>`).join('');
     return `<div class="daily-claim-row${preview.stale ? ' query-stale' : ''}">
     ${accountNameMarkup({ ...account, id: preview.account_id }, 'claim-account')}
-    <div class="daily-claim-status"><p class="daily-claim-feedback" role="status"></p>${details ? infoTip(details, '查询状态') : ''}</div>
-    <div class="daily-claim-grants">${(plan.entitlements || []).map(entitlement => `<div><strong title="${esc(fmtInt(entitlement.grant_units))} ${esc(entitlement.unit_type || 'Token')}">${fmtQuota(entitlement.grant_units)}<small> ${esc(entitlement.unit_type || 'Token')}</small></strong><span title="${esc(entitlement.show_name || entitlement.meter || '')}">${esc(entitlement.show_name || entitlement.meter || '')}</span></div>`).join('')}</div>
+    <div class="daily-claim-status"><p class="daily-claim-feedback" role="status"></p>${details ? `<small class="warn-text">${esc(details)}</small>` : ''}</div>
+    <div class="daily-claim-grants">${grants.length > 1 ? `<details><summary class="disclosure-link">${grants.length} 项额度</summary>${items}</details>` : items}</div>
     <div class="daily-claim-action"><button type="button" class="btn" data-claim-skip aria-label="取消 ${esc(name)} 的验证" hidden>取消验证</button><button type="button" class="btn primary" data-claim="${esc(preview.account_id)}" data-plan="${esc(plan.plan_id)}" aria-label="领取 ${esc(name)} 的每日免费 Token">领取</button></div>
   </div>`;
   }).join('');
@@ -341,7 +346,7 @@ function setupTimeField(main, hooks) {
     if (event.key === 'ArrowUp') next = options[Math.max(0, index - 1)];
     else if (event.key === 'ArrowDown') next = options[Math.min(options.length - 1, index + 1)];
     else if (event.key === 'Home') next = options[0];
-    else if (event.key === 'End') next = options.at(-1);
+    else if (event.key === 'End') next = options[options.length - 1];
     else if (event.key === 'ArrowRight') next = col.nextElementSibling?.querySelector('.selected');
     else if (event.key === 'ArrowLeft') next = col.previousElementSibling?.querySelector('.selected');
     if (next) { event.preventDefault(); next.focus(); }
@@ -367,7 +372,7 @@ function setupTimeField(main, hooks) {
 }
 
 function pageClaims(main) {
-  let previews = [], accounts = [], accountsError = '', batchRunning = false, loading = false, page = 1;
+  let previews = [], accounts = new Map(), accountsError = '', batchRunning = false, loading = false, page = 1;
   let batchStopped = false, batchRemaining = 0;
   let schedule = null, scheduleSaving = false, scheduleError = '';
   let discoveryError = '', loadController;
@@ -376,7 +381,7 @@ function pageClaims(main) {
   const pageSize = 8;
   main.innerHTML = `${pagehead('领卡中心', '<button type="button" class="btn" id="claims-refresh">' + icon('refresh', 14) + '刷新</button>')}
     <section class="daily-claim-card fade-up" aria-labelledby="daily-claim-title">
-      <header class="daily-claim-header"><div class="daily-claim-title"><span class="daily-claim-icon">${icon('gift', 22)}</span><h2 id="daily-claim-title">每日免费 Token</h2></div><div class="daily-claim-actions"><div class="daily-claim-schedule"><span class="time-field control-compact" id="claims-time-field"><input id="claims-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5" value="19:02" disabled aria-label="每日浏览器定时领取时间（北京时间）"><button type="button" class="time-field-trigger" id="claims-time-trigger" aria-label="选择定时领取时间" aria-expanded="false" aria-haspopup="dialog" aria-controls="claims-time-pop" disabled>${icon('timer', 13)}</button><span class="time-field-pop control-compact" id="claims-time-pop" hidden role="dialog" aria-label="选择定时领取时间"><span class="time-field-col" data-unit="hour" role="group" aria-label="小时"></span><span class="time-field-col" data-unit="minute" role="group" aria-label="分钟"></span></span></span><label for="claims-schedule">定时领取（北京时间）<input id="claims-schedule" type="checkbox" role="switch" disabled></label><span id="claims-schedule-info">${infoTip('服务需保持运行，浏览器依赖在「设置 → 上游安全验证」配置。', '定时领取')}</span></div><button type="button" class="btn" id="claims-stop" hidden>停止剩余领取</button><button type="button" class="btn primary" id="claims-all" disabled>全部领取</button></div></header>
+      <header class="daily-claim-header"><div class="daily-claim-title"><span class="daily-claim-icon">${icon('gift', 22)}</span><h2 id="daily-claim-title">每日免费 Token</h2></div><div class="daily-claim-actions"><div class="daily-claim-schedule"><span class="time-field control-compact" id="claims-time-field"><input id="claims-time" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="5" value="19:02" disabled aria-label="每日定时领取时间（北京时间）"><button type="button" class="time-field-trigger" id="claims-time-trigger" aria-label="选择定时领取时间" aria-expanded="false" aria-haspopup="dialog" aria-controls="claims-time-pop" disabled>${icon('timer', 13)}</button><span class="time-field-pop control-compact" id="claims-time-pop" hidden role="dialog" aria-label="选择定时领取时间"><span class="time-field-col" data-unit="hour" role="group" aria-label="小时"></span><span class="time-field-col" data-unit="minute" role="group" aria-label="分钟"></span></span></span><label for="claims-schedule">定时领取（北京时间）<input id="claims-schedule" type="checkbox" role="switch" disabled></label></div><button type="button" class="btn" id="claims-stop" hidden>停止剩余领取</button><button type="button" class="btn primary" id="claims-all" disabled>全部领取</button></div></header>
       <div id="claims-content" class="daily-claim-list" aria-busy="true"><div class="skeleton-block"></div></div>
       <footer class="daily-claim-footer"><span id="claims-update" class="result-count" aria-live="polite">正在查询…</span><span id="claims-summary" class="result-count" role="status"></span><div class="daily-claim-footer-end"><div id="claims-notice"></div><nav class="pager" id="claims-pages" aria-label="可领取账号分页" hidden></nav></div></footer>
     </section>`;
@@ -385,16 +390,17 @@ function pageClaims(main) {
   const active = () => main.contains(content) && TOKEN === token && !$('#app-view').classList.contains('hidden');
   const visiblePreviews = () => {
     const records = manualClaimResults();
-    return previews.map(preview => ({ ...preview, plans: (preview.plans || []).filter(plan => !records.get(claimJobKey({ account_id: preview.account_id, plan_id: plan.plan_id }))?.ok) }));
+    return previews.map(preview => ({ ...preview, plans: claimablePlans(preview).filter(plan => !records.get(claimJobKey({ account_id: preview.account_id, plan_id: plan.plan_id }))?.ok) }))
+      .filter(preview => preview.plans.length);
   };
-  const jobs = () => visiblePreviews().flatMap(preview => claimablePlans(preview).map(plan => ({ account_id: preview.account_id, plan_id: plan.plan_id })));
-  const accountFor = id => accounts.find(account => account.id === id) || { label: previews.find(preview => preview.account_id === id)?.label };
-  const syncBusy = () => {
+  const jobs = () => visiblePreviews().flatMap(preview => preview.plans.map(plan => ({ account_id: preview.account_id, plan_id: plan.plan_id })));
+  const accountFor = id => accounts.get(id) || { label: previews.find(preview => preview.account_id === id)?.label };
+  const syncBusy = (ready) => {
     if (!active()) return;
     const busy = batchRunning || pendingClaims.size > 0;
     const pendingAccounts = new Set([...pendingClaims.values()].map(entry => entry.job.account_id));
     const results = manualClaimResults();
-    const total = busy ? 0 : jobs().length;
+    const total = busy ? 0 : (ready || visiblePreviews()).reduce((sum, preview) => sum + preview.plans.length, 0);
     const refreshButton = $('#claims-refresh', main);
     refreshButton.disabled = busy || loading || scheduleSaving;
     btnLoading(refreshButton, loading);
@@ -440,29 +446,10 @@ function pageClaims(main) {
     const time = schedule?.time || '19:02';
     $('#claims-time', main).value = time;
     timeField.highlight();
-    const details = ['服务端执行定时领取，关闭网页后仍会运行。浏览器依赖在「设置 → 上游安全验证」配置。'];
-    if (schedule?.browser_window) {
-      const window = schedule.browser_window;
-      const clock = value => new Date(value).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit' });
-      details.push(`浏览器窗口：${clock(window.start_at)}–${clock(window.end_at)}，任务完成后提前退出。`);
-    }
-    if (scheduleError) details.push('设置读取失败：' + scheduleError);
-    if (schedule?.next_run_at) details.push('下次执行：' + new Date(schedule.next_run_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '。');
-    const last = schedule?.last_run;
-    if (last?.started_at) {
-      const date = new Date(last.finished_at || last.started_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
-      const pending = last.pending_manual ?? (last.results || []).filter(result => result.requires_verification).length;
-      const state = { running: '执行中', retry_wait: '等待恢复', completed: '已完成', partial: '部分成功', failed: '领取失败', needs_verification: '待浏览器验证', interrupted: '已中断' }[last.status] || last.status;
-      details.push(`上次执行：${date}，${state}，已领取 ${last.claimed || 0} 张${last.failed ? `，失败 ${last.failed} 项` : ''}${pending ? `，${pending} 项待浏览器验证` : ''}。`);
-      if (last.next_retry_at && schedule.enabled) details.push('恢复时间：' + new Date(last.next_retry_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '。');
-      const reasons = [...new Set((last.results || []).filter(result => !result.ok && !result.no_cards).map(result => result.error || result.message).filter(Boolean))];
-      if (reasons.length) details.push('未领取原因：' + reasons.join('；'));
-    }
-    $('#claims-schedule-info', main).innerHTML = infoTip(details.join('\n'), '定时领取');
   }
   function paint() {
     if (!active()) return;
-    const ready = visiblePreviews().filter(preview => claimablePlans(preview).length);
+    const ready = visiblePreviews();
     const failures = previews.filter(preview => preview.error);
     const pagination = UI.paginate(ready, page, pageSize), { items, pages } = pagination;
     page = pagination.page;
@@ -470,14 +457,15 @@ function pageClaims(main) {
       : loading ? '<div class="skeleton-block"></div>'
       : '<div class="daily-claim-empty">' + icon('gift', 28) + `<p${discoveryError || failures.length ? ' role="alert"' : ''}>${discoveryError || failures.length ? '查询未完成，请刷新重试' : '暂无可领取的卡片'}</p></div>`;
     const notices = [];
-    if (failures.length) notices.push(`<span class="warn-text">${failures.length} 个账号未更新</span>${infoTip(failures.map(preview => `${accountFor(preview.account_id).platform_name || preview.label || '账号'}：${preview.error}${preview.stale ? '（保留上次有效结果）' : ''}`).join('\n'), '账号查询失败')}`);
-    if (discoveryError) notices.push(infoTip(discoveryError, '查询失败'));
-    if (accountsError) notices.push(infoTip('官方账号信息暂不可用：' + accountsError, '账号信息'));
-    $('#claims-notice', main).innerHTML = notices.join('');
+    if (failures.length) notices.push(failures.length + ' 个账号未更新');
+    if (scheduleError) notices.push('定时设置读取失败：' + scheduleError);
+    if (discoveryError) notices.push(discoveryError);
+    if (accountsError) notices.push('官方账号信息暂不可用：' + accountsError);
+    $('#claims-notice', main).textContent = notices.join('；');
     const pager = $('#claims-pages', main);
     pager.hidden = pages === 1;
     pager.innerHTML = pages > 1 ? `<button type="button" data-claim-page="-1" aria-label="上一页可领取账号" ${page === 1 ? 'disabled' : ''}>‹</button><span>${page} / ${pages}</span><button type="button" data-claim-page="1" aria-label="下一页可领取账号" ${page === pages ? 'disabled' : ''}>›</button>` : '';
-    syncBusy();
+    syncBusy(ready);
   }
   async function load(refresh = false) {
     if (!active() || loading || batchRunning || pendingClaims.size || scheduleSaving) return;
@@ -485,33 +473,22 @@ function pageClaims(main) {
     const controller = new AbortController();
     loadController = controller;
     const current = () => active() && loadController === controller && !controller.signal.aborted;
-    const request = async (path, timeout = 12000) => {
-      const pending = new AbortController();
-      const abort = () => pending.abort();
-      controller.signal.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(abort, timeout);
-      try {
-        return await api(path, { cache: 'no-store', signal: pending.signal });
-      } finally {
-        clearTimeout(timer);
-        controller.signal.removeEventListener('abort', abort);
-      }
-    };
-    const errorMessage = error => ['AbortError', 'TimeoutError'].includes(error.name) ? '查询超时，请刷新重试' : error.message;
+    const request = (path, timeout = 12000) => api(path, { cache: 'no-store', signal: controller.signal, timeout });
+    const errorMessage = error => error.code === 'request_timeout' ? '查询超时，请刷新重试' : error.message;
     const validPreviousPlans = preview => claimablePlans(preview).filter(plan => Number(plan.ends_at) * 1000 > Date.now());
     discoveryError = '';
     loading = true; syncBusy(); content.setAttribute('aria-busy', 'true');
     $('#claims-update', main).textContent = refresh ? '正在查询…' : '正在读取已保存结果…';
     // Account names and schedule settings must not delay card discovery.
-    void request(refresh ? '/api/accounts' : '/api/accounts?view=claims').then(result => {
+    void request('/api/accounts?view=claims' + (refresh ? '&refresh_names=1' : '')).then(result => {
       if (!current()) return;
       if (!Array.isArray(result)) throw new Error('账号信息返回格式无效');
-      accounts = result; accountsError = ''; paint();
+      accounts = new Map(result.map(account => [account.id, account])); accountsError = ''; paint();
     }).catch(error => {
       if (!current()) return;
       accountsError = errorMessage(error); paint();
     });
-    void request('/api/claims/schedule').then(result => {
+    void request('/api/claims/schedule?view=settings').then(result => {
       if (!current() || scheduleSaving) return;
       schedule = result; scheduleError = ''; paintSchedule(); syncBusy();
     }).catch(error => {
@@ -533,7 +510,7 @@ function pageClaims(main) {
       const failed = previews.filter(preview => preview.error).length;
       const time = discovery.checked_at ? new Date(discovery.checked_at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
       $('#claims-update', main).textContent = failed && failed === previews.length ? '查询未完成'
-        : discovery.cached ? time ? `上次更新 ${time}` : '未刷新 · 点击刷新查询'
+        : discovery.cached ? time ? `上次更新 ${time}` : '尚未刷新'
         : `${failed ? '部分更新' : '更新于'} ${time}`;
     } catch (error) {
       if (current()) {
@@ -765,7 +742,7 @@ function pageClaims(main) {
       for (const job of queued) {
         let result = { canceled: true };
         if (active() && !batchStopped && !blockedAccounts.has(job.account_id)) {
-          const index = visiblePreviews().filter(preview => claimablePlans(preview).length).findIndex(preview => preview.account_id === job.account_id);
+          const index = visiblePreviews().findIndex(preview => preview.account_id === job.account_id);
           const targetPage = Math.floor(Math.max(0, index) / pageSize) + 1;
           if (targetPage !== page) { page = targetPage; paint(); }
           // Count each attempted account once, regardless of its cards, result or manual fallback.

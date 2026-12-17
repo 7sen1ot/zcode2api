@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -15,12 +16,20 @@ import (
 )
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(shared.JSONBytes(v))
+	if data, ok := v.(json.RawMessage); ok {
+		writeJSONBytes(w, status, data)
+		return
+	}
+	writeJSONBytes(w, status, shared.JSONBytes(v))
 }
 
-func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
+func writeJSONBytes(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func readBodyBytes(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
 	if err != nil {
@@ -40,7 +49,15 @@ func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
 		}
 	}
 	if len(bytes.TrimSpace(b)) == 0 {
-		return shared.M{}, nil
+		return []byte("{}"), nil
+	}
+	return b, nil
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
+	b, err := readBodyBytes(w, r)
+	if err != nil {
+		return nil, err
 	}
 	v := shared.ParseBytes(b, nil)
 	m, ok := v.(map[string]any)

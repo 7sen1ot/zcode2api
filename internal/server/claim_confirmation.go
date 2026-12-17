@@ -21,7 +21,7 @@ func pendingClaimPrefix(id string) string { return "pending_claim:" + id + ":" }
 func pendingClaimKey(id, plan string) string { return pendingClaimPrefix(id) + shared.Hash(plan) }
 
 func (a *App) claimAccountScope(account shared.M) string {
-	identity := accountdata.JwtPayload(a.accountTokens(account)["zcode_jwt"])
+	identity := accountdata.JwtPayload(a.loginJWT(account))
 	return shared.JSONHash([]any{a.origin, account["id"], account["customer_id"], identity["user_id"], identity["sub"]})
 }
 
@@ -56,7 +56,7 @@ func ownedClaimPlan(plan shared.M) bool {
 
 // Missing identifiers and incomplete entries cannot prove absence. A complete
 // match still wins if the response contains another copy of the same campaign.
-func claimOwnership(plans []any, id, key string) (shared.M, bool) {
+func claimOwnership(plans []any, matches func(string) bool) (shared.M, bool) {
 	complete := true
 	for _, value := range plans {
 		plan := shared.Obj(value)
@@ -65,7 +65,7 @@ func claimOwnership(plans []any, id, key string) (shared.M, bool) {
 			complete = false
 			continue
 		}
-		if pendingClaimKey(id, planID) != key {
+		if !matches(planID) {
 			continue
 		}
 		if ownedClaimPlan(plan) {
@@ -98,7 +98,7 @@ func (a *App) confirmOwnedClaim(id, trigger string, owned, diagnostic shared.M) 
 // Called under applyMu for a current, successful balance. The foreground
 // claim owns reconciliation while its POST or confirmation is in progress.
 func (a *App) reconcileBalanceClaims(account, balance shared.M) {
-	plans, valid := shared.Obj(shared.Obj(balance["raw"])["data"])["plans"].([]any)
+	plans, valid := accountdata.BalancePayload(balance["raw"])["plans"].([]any)
 	requestedAt := shared.Integer(balance["_balance_requested_at"])
 	if !valid || requestedAt == 0 {
 		return
@@ -129,7 +129,9 @@ func (a *App) reconcileBalanceClaims(account, balance shared.M) {
 		if started <= 0 || requestedAt <= started || pending["scope"] != scope {
 			continue
 		}
-		plan, known := claimOwnership(plans, id, key)
+		plan, known := claimOwnership(plans, func(planID string) bool {
+			return pendingClaimKey(id, planID) == key
+		})
 		if plan != nil {
 			trigger := shared.Str(shared.Fallback(pending["trigger"], "manual"))
 			if err := a.confirmOwnedClaim(id, trigger, plan, nil); err != nil {
@@ -198,7 +200,7 @@ func (a *App) reconcilePendingClaim(parent context.Context, account shared.M, pl
 	if diagnostic, ok := parent.Value(claimCaptchaDiagnosticKey{}).(shared.M); ok {
 		diagnostic["stage"] = "claim_confirmation"
 	}
-	// Invalidate earlier flights as well as the cache: a pre-POST balance cannot resolve this claim.
+	// A pre-POST balance request cannot resolve this claim.
 	if !a.invalidateClaimBalance(id, false) {
 		return nil, claimResultUnknown(started)
 	}
@@ -206,7 +208,7 @@ func (a *App) reconcilePendingClaim(parent context.Context, account shared.M, pl
 	if err != nil || !shared.Truth(balance["ok"]) {
 		return nil, claimResultUnknown(started)
 	}
-	data := shared.Obj(shared.Obj(balance["raw"])["data"])
+	data := accountdata.BalancePayload(balance["raw"])
 	plans, valid := data["plans"].([]any)
 	current, err := a.readAccount(ctx, id)
 	if err != nil || !valid || current == nil || a.claimAccountScope(current) != scope {
@@ -215,7 +217,9 @@ func (a *App) reconcilePendingClaim(parent context.Context, account shared.M, pl
 	if _, err := a.applyBalance(current, balance); err != nil {
 		return nil, claimResultUnknown(started)
 	}
-	owned, known := claimOwnership(plans, id, key)
+	// The foreground caller already has the original plan ID. Only background
+	// reconciliation has to match the legacy hashed settings keys.
+	owned, known := claimOwnership(plans, func(planID string) bool { return planID == plan })
 	if owned != nil {
 		diagnostic, _ := parent.Value(claimCaptchaDiagnosticKey{}).(shared.M)
 		if err := a.confirmOwnedClaim(id, trigger, owned, diagnostic); err != nil {

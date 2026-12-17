@@ -18,9 +18,10 @@ import (
 var defaultSubagentInsert string
 
 type inferenceSource struct {
-	SessionType string
-	QuerySource string
-	Template    wire.SystemTemplate
+	SessionType        string
+	QuerySource        string
+	Template           wire.SystemTemplate
+	ForwardAttribution bool
 }
 
 // Claude Code composes user_id as user_<id>_session_<sid>_account_<acct>, so
@@ -74,11 +75,7 @@ func inputItems(v any) []any {
 var querySourcePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 func (a *App) parseInferenceSource(r *http.Request) (inferenceSource, error) {
-	cfg := a.config(
-		"zcode_template_mode", "zcode_subagent_template",
-		"zcode_subagent_insert_enabled", "zcode_subagent_harness_enabled", "zcode_subagent_files_enabled", "zcode_subagent_comments_enabled",
-		"zcode_subagent_finishing_work_enabled", "zcode_subagent_memory_notes_enabled",
-	)
+	cfg := a.config()
 	mode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Zcode-Template-Mode")))
 	explicitMode := mode != ""
 	source := inferenceSource{
@@ -112,13 +109,18 @@ func (a *App) parseInferenceSource(r *http.Request) (inferenceSource, error) {
 	template.CommentsEnabled = shared.Truth(cfg["zcode_subagent_comments_enabled"])
 	template.FinishingWorkEnabled = shared.Truth(cfg["zcode_subagent_finishing_work_enabled"])
 	template.MemoryNotesEnabled = shared.Truth(cfg["zcode_subagent_memory_notes_enabled"])
-	if explicitMode && source.SessionType != "" && source.SessionType != template.SessionType() {
+	sessionType := template.SessionType()
+	if explicitMode && source.SessionType != "" && source.SessionType != sessionType {
 		return source, fault.Invalid("X-Zcode-Session-Type 与 X-Zcode-Template-Mode 不一致")
 	}
-	source.Template, source.SessionType = template, template.SessionType()
+	// Ordinary main turns only need local attribution. Preserve explicit client choices.
+	source.ForwardAttribution = sessionType == wire.TemplateSubagent || source.SessionType != ""
+	source.Template, source.SessionType = template, sessionType
 	if source.QuerySource == "" {
 		source.QuerySource = template.QuerySource()
-	} else if !querySourcePattern.MatchString(source.QuerySource) {
+	} else if querySourcePattern.MatchString(source.QuerySource) {
+		source.ForwardAttribution = true
+	} else {
 		// Official attribution omits invalid query sources instead of sending them.
 		source.QuerySource = ""
 	}

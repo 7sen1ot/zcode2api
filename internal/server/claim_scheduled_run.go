@@ -86,24 +86,40 @@ func (run *scheduledClaimRun) canContinue(account *scheduledClaimAccount, at int
 	return false
 }
 
+// Scheduling only needs scalar fields. Keep the optional fields consistent
+// with the checkpoint's JSON representation.
+func (run *scheduledClaimRun) snapshot() shared.M {
+	state := shared.M{
+		"version": run.Version, "day": run.Day, "scheduled_at": run.ScheduledAt, "started_at": run.StartedAt,
+		"retry_deadline": run.RetryDeadline, "status": run.Status, "checked": run.Checked, "claimed": run.Claimed,
+		"failed": run.Failed, "pending_manual": run.PendingManual, "pending": run.Pending,
+	}
+	if run.FinishedAt != 0 {
+		state["finished_at"] = run.FinishedAt
+	}
+	if run.NextRetryAt != 0 {
+		state["next_retry_at"] = run.NextRetryAt
+	}
+	if run.Unconfirmed != 0 {
+		state["unconfirmed"] = run.Unconfirmed
+	}
+	return state
+}
+
 // Keep one copy of results in the checkpoint; flatten only for API consumers.
-func scheduledClaimReport(run shared.M) shared.M {
-	if shared.Integer(run["version"]) != 2 {
-		return run
-	}
+func (run *scheduledClaimRun) report() shared.M {
+	report := run.snapshot()
 	results := []any{}
-	for _, value := range shared.Arr(run["accounts"]) {
-		account := shared.Obj(value)
-		if account["result"] != nil {
-			results = append(results, shared.Merge(shared.Obj(account["result"]), shared.M{"account": account["account_id"], "status": account["status"]}))
+	for _, account := range run.Accounts {
+		if len(account.Result) > 0 {
+			results = append(results, shared.Merge(account.Result, shared.M{"account": account.ID, "status": account.Status}))
 		}
-		for _, value := range shared.Arr(account["items"]) {
-			item := shared.Obj(value)
-			results = append(results, shared.Merge(shared.Obj(item["result"]), shared.M{"account": account["account_id"], "plan_id": item["plan_id"], "status": item["status"], "attempts": item["attempts"]}))
+		for _, item := range account.Items {
+			results = append(results, shared.Merge(item.Result, shared.M{"account": account.ID, "plan_id": item.PlanID, "status": item.Status, "attempts": item.Attempts}))
 		}
 	}
-	run["results"] = results
-	return run
+	report["accounts"], report["results"] = run.Accounts, results
+	return report
 }
 
 func scheduledClaimError(ctx context.Context, err error) shared.M {
@@ -116,7 +132,8 @@ func scheduledClaimError(ctx context.Context, err error) shared.M {
 	if due, scheduled := ctx.Value(scheduledClaimContextKey{}).(int64); scheduled {
 		detail["batch_id"], detail["verification_mode"] = fmt.Sprintf("scheduled-%d", due), "server"
 	}
-	return shared.M{"ok": false, "code": failure.Code, "error": fault.ConciseFailureMessage(failure), "message": fault.ConciseFailureMessage(failure), "failure_kind": failure.Kind, "retryable": failure.Retryable, "retry_after_ms": failure.RetryAfter.Milliseconds(), "requires_verification": captchasdk.ClaimBrowserFallback(failure), "error_detail": detail}
+	message := fault.ConciseFailureMessage(failure)
+	return shared.M{"ok": false, "code": failure.Code, "error": message, "message": message, "failure_kind": failure.Kind, "retryable": failure.Retryable, "retry_after_ms": failure.RetryAfter.Milliseconds(), "requires_verification": captchasdk.ClaimBrowserFallback(failure), "error_detail": detail}
 }
 
 // Read existing guards without admitting a request or recording another claim failure.
@@ -127,7 +144,7 @@ func (a *App) scheduledClaimCooldown(ctx context.Context, account shared.M) shar
 	key := a.captchaSceneKey(ctx)
 	a.captcha.mu.Lock()
 	if scene, ok := a.captcha.scenes[key]; ok && now.Before(scene.Expires) && shared.Truth(scene.Value["enabled"]) {
-		scope = a.captchaRequestScope(ctx, account, scene.Value)
+		scope = a.captchaRequestScope(scope, scene.Value)
 	}
 	a.captcha.mu.Unlock()
 	var failure *fault.Failure
@@ -161,7 +178,7 @@ func scheduledClaimRetryable(result shared.M) bool {
 		// runtime cannot be repaired by repeating the same command.
 		stage := shared.Str(shared.Obj(result["verification"])["sdk_stage"])
 		return stage == "sdk_load" || stage == "sdk_init" || stage == "sdk_ready" || stage == "sdk_verify"
-	case "captcha_interaction_required", "captcha_jsdom_missing", "captcha_proxy_unsupported", "captcha_config_invalid", "captcha_scene_disabled", "captcha_session_invalid":
+	case "captcha_interaction_required", "captcha_proxy_unsupported", "captcha_config_invalid", "captcha_scene_disabled", "captcha_session_invalid":
 		return false
 	}
 	switch shared.Str(result["failure_kind"]) {
@@ -261,16 +278,17 @@ func (a *App) loadScheduledClaims() (shared.M, *scheduledClaimRun, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	last := shared.Obj(shared.Parse(raw, nil))
 	invalid := errors.New("自动领卡任务记录无效")
-	if shared.Integer(shared.First(last["scheduled_at"], last["started_at"])) <= 0 {
-		return nil, nil, invalid
-	}
-	if shared.Integer(last["version"]) != 2 {
+	var run scheduledClaimRun
+	if json.Unmarshal([]byte(raw), &run) != nil || run.Version != 2 {
+		// A malformed v2 record must never fall back to legacy scheduling.
+		last := shared.Obj(shared.Parse(raw, nil))
+		if shared.Integer(last["version"]) == 2 || shared.Integer(shared.First(last["scheduled_at"], last["started_at"])) <= 0 {
+			return nil, nil, invalid
+		}
 		return last, nil, nil
 	}
-	var run scheduledClaimRun
-	if json.Unmarshal([]byte(raw), &run) != nil || run.ScheduledAt <= 0 || run.RetryDeadline <= run.ScheduledAt || run.Accounts == nil || run.Status == "" {
+	if run.ScheduledAt <= 0 || run.RetryDeadline <= run.ScheduledAt || run.Accounts == nil || run.Status == "" {
 		return nil, nil, invalid
 	}
 	for _, account := range run.Accounts {
@@ -283,7 +301,7 @@ func (a *App) loadScheduledClaims() (shared.M, *scheduledClaimRun, error) {
 			}
 		}
 	}
-	return last, &run, nil
+	return run.snapshot(), &run, nil
 }
 
 func finishScheduledAccount(account *scheduledClaimAccount) {
@@ -367,11 +385,8 @@ func (a *App) runScheduledClaims(ctx context.Context, due time.Time) (shared.M, 
 		if err != nil {
 			return nil, err
 		}
-		for _, value := range accounts {
-			r := shared.Obj(value)
-			if a.accountTokens(r)["zcode_jwt"] != "" {
-				run.Accounts = append(run.Accounts, &scheduledClaimAccount{ID: shared.Str(r["id"]), Status: "pending", Items: []*scheduledClaimItem{}})
-			}
+		for r := range accounts {
+			run.Accounts = append(run.Accounts, &scheduledClaimAccount{ID: shared.Str(r["id"]), Status: "pending", Items: []*scheduledClaimItem{}})
 		}
 	}
 	if err := a.saveScheduledClaims(&run); err != nil {
@@ -418,7 +433,7 @@ func (a *App) runScheduledClaims(ctx context.Context, due time.Time) (shared.M, 
 			return nil, err
 		}
 	}
-	return scheduledClaimReport(shared.Obj(shared.ParseBytes(shared.JSONBytes(run), nil))), nil
+	return run.report(), nil
 }
 
 // Reconcile successes even if the process exited after receiving the claim but
@@ -480,7 +495,7 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 	if err := checkpoint(); err != nil {
 		return err
 	}
-	if r == nil || r["status"] == "disabled" || r["status"] == "needs_relogin" || a.accountTokens(r)["zcode_jwt"] == "" {
+	if r == nil || r["status"] == "disabled" || r["status"] == "needs_relogin" || a.loginJWT(r) == "" {
 		account.Result = shared.M{"ok": false, "message": "账号不存在、已停用或需要重新登录"}
 		finishScheduledAccount(account)
 		return nil
@@ -534,7 +549,7 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 			}
 		}
 	}
-	account.ExitHash = claimProxyExitHash(pinned)
+	account.ExitHash = routing.ExitHash(pinned)
 	if ctx.Err() != nil || !a.scheduledClaimEnabled(due) {
 		return nil
 	}
@@ -550,17 +565,17 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 		}
 		return a.deferScheduledClaimAccount(run, account, scheduledClaimRetryable(account.Result))
 	}
-	available := map[string]bool{}
+	// Existing cards stay in checkpoint order even if no longer offered.
+	available := make(map[string]bool, len(account.Items))
+	for _, item := range account.Items {
+		available[item.PlanID] = false
+	}
 	for _, value := range shared.Arr(p["plans"]) {
 		plan := shared.Str(shared.Obj(value)["plan_id"])
-		available[plan] = true
-		found := false
-		for _, item := range account.Items {
-			found = found || item.PlanID == plan
-		}
-		if !found {
+		if _, known := available[plan]; !known {
 			account.Items = append(account.Items, &scheduledClaimItem{PlanID: plan, Status: "pending"})
 		}
+		available[plan] = true
 	}
 	if len(account.Items) == 0 {
 		// Campaign delivery may lag the configured minute. Keep discovering
@@ -570,7 +585,7 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 		return a.deferScheduledClaimAccount(run, account, true)
 	}
 	attempted := false
-	for _, item := range account.Items {
+	for i, item := range account.Items {
 		if !scheduledClaimOpen(item.Status) {
 			continue
 		}
@@ -593,7 +608,8 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 			item.Status = "failed"
 		} else {
 			result := a.scheduledClaimCooldown(pinned, r)
-			if result == nil {
+			countedAttempt := result == nil
+			if countedAttempt {
 				item.Attempts++
 				item.Status, item.Result = "running", nil
 				if err := checkpoint(); err != nil {
@@ -604,33 +620,38 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 				if claimErr != nil {
 					result = shared.Merge(scheduledClaimError(ctx, claimErr), result)
 				}
-				if scheduledClaimWaiting(result) {
-					item.Attempts--
-				}
 			}
 			item.Result = result
 			if scheduledClaimWaiting(result) {
+				if countedAttempt {
+					item.Attempts--
+				}
 				if !attempted {
 					account.Attempts--
 				}
 				item.Status = "retry_wait"
-				account.RetryAt = shared.NowMS() + max(dailyClaimRecoveryDelay.Milliseconds(), shared.Integer(result["retry_after_ms"]))
+				account.RetryAt = scheduledClaimRetryAt(result)
 				return a.deferScheduledClaimAccount(run, account, true)
 			}
 			attempted = true
-			item.Status = "failed"
-			if shared.Truth(result["ok"]) {
+			switch {
+			case shared.Truth(result["ok"]):
 				item.Status = "claimed"
-			} else if shared.Truth(result["requires_verification"]) {
-				item.Status = "needs_verification"
-			}
-			if !shared.Truth(result["ok"]) && (claimNeedsConfirmation(result) || scheduledClaimRetryable(result) && account.Attempts < scheduledClaimLimit) {
+			case claimNeedsConfirmation(result) || scheduledClaimRetryable(result) && account.Attempts < scheduledClaimLimit:
 				item.Status = "retry_wait"
-				account.RetryAt = max(account.RetryAt, shared.NowMS()+max(dailyClaimRecoveryDelay.Milliseconds(), shared.Integer(result["retry_after_ms"])))
+				account.RetryAt = max(account.RetryAt, scheduledClaimRetryAt(result))
+			case shared.Truth(result["requires_verification"]):
+				item.Status = "needs_verification"
+			default:
+				item.Status = "failed"
 			}
 		}
-		if err := checkpoint(); err != nil {
-			return err
+		// The caller immediately checkpoints the finished account. Only fold a
+		// final success into that write; preserve every pre-submission marker.
+		if i+1 < len(account.Items) || item.Status != "claimed" {
+			if err := checkpoint(); err != nil {
+				return err
+			}
 		}
 		if item.Status == "needs_verification" || item.Result["failure_kind"] == "auth" || item.Result["failure_kind"] == "account_risk" {
 			// Do not submit further cards for an account needing intervention.
@@ -645,11 +666,12 @@ func (a *App) runScheduledClaimAccount(ctx context.Context, due time.Time, run *
 	return a.deferScheduledClaimAccount(run, account, false)
 }
 
+func scheduledClaimRetryAt(result shared.M) int64 {
+	return shared.NowMS() + max(dailyClaimRecoveryDelay.Milliseconds(), shared.Integer(result["retry_after_ms"]))
+}
+
 func (a *App) deferScheduledClaimAccount(run *scheduledClaimRun, account *scheduledClaimAccount, retry bool) error {
-	retryAt := max(account.RetryAt, shared.NowMS()+dailyClaimRecoveryDelay.Milliseconds())
-	if account.Result != nil {
-		retryAt = max(retryAt, shared.NowMS()+shared.Integer(account.Result["retry_after_ms"]))
-	}
+	retryAt := max(account.RetryAt, scheduledClaimRetryAt(account.Result))
 	for _, item := range account.Items {
 		// Relative item delays were already converted to account.RetryAt.
 		if account.Result == nil && scheduledClaimOpen(item.Status) {

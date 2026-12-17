@@ -47,14 +47,12 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	if r == nil {
 		return nil, fmt.Errorf("账号不存在")
 	}
-	token := a.accountTokens(r)["zcode_jwt"]
+	token := a.loginJWT(r)
 	if token == "" {
 		return nil, fmt.Errorf("该账号无 zcode_jwt，无法领取")
 	}
-	if e := captchasdk.ValidateClaimVerification(verification); e != nil {
-		return nil, e
-	}
 	if manual {
+		// The HTTP handler validates manual input before acquiring any locks.
 		ctx = claimBatchProxyContext(ctx, verification)
 	}
 	if due, scheduled := ctx.Value(scheduledClaimContextKey{}).(int64); scheduled {
@@ -147,10 +145,10 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	if gateFailure != nil {
 		return nil, gateFailure
 	}
-	var sdkVerification captchaVerification
+	ticket := captchaTicket{param: shared.Str(verification["captcha_verify_param"]), region: shared.Str(verification["captcha_region"])}
 	defer func() {
 		if err != nil || failure != nil {
-			a.rejectCaptchaVerification(sdkVerification)
+			a.rejectCaptchaTicket(ticket)
 		}
 		if err != nil {
 			finish(upstreamRequestFailure(ctx, err))
@@ -158,17 +156,12 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			finish(failure)
 		}
 	}()
-	headers := shared.M{"X-Device-Mid": r["device_mid"]}
-	if param := shared.Str(verification["captcha_verify_param"]); param != "" {
-		if failure := a.reserveCaptchaTicket(param); failure != nil {
+	var verificationFailure *fault.Failure
+	if ticket.param != "" {
+		if failure := a.reserveCaptchaTicket(ticket.param); failure != nil {
 			return nil, failure
 		}
-		headers["X-Aliyun-Captcha-Verify-Param"] = param
-		headers["X-Aliyun-Captcha-Verify-Region"] = verification["captcha_region"]
-	}
-	var verificationFailure *fault.Failure
-	// Both manual entry points try the browser SDK first; page tickets are the final fallback.
-	if shared.Str(verification["captcha_verify_param"]) == "" {
+	} else {
 		diagnostic["stage"] = "scene"
 		var scene shared.M
 		scene, verificationFailure = a.captchaScene(ctx, r)
@@ -182,7 +175,7 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			} else if trigger == "scheduled" {
 				purpose = captchasdk.CaptchaPurposeScheduledClaim
 			}
-			sdkVerification, verificationFailure = a.captchaHeaders(ctx, r, purpose, true)
+			ticket, verificationFailure = a.claimCaptchaTicket(ctx, r, purpose)
 		}
 		a.prepareProxyFailover(ctx, verificationFailure)
 		if verificationFailure == nil {
@@ -190,16 +183,18 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			if e != nil {
 				return nil, e
 			}
-			if failure := validateCaptchaRequestToken(sdkVerification, r, token); failure != nil {
+			if failure := validateCaptchaRequestToken(ticket, r, token); failure != nil {
 				return nil, failure
-			}
-			for key := range sdkVerification.Headers {
-				headers[key] = sdkVerification.Headers.Get(key)
 			}
 		}
 	}
+	headers := shared.M{"X-Device-Mid": r["device_mid"]}
+	if ticket.param != "" {
+		headers["X-Aliyun-Captcha-Verify-Param"] = ticket.param
+		headers["X-Aliyun-Captcha-Verify-Region"] = ticket.region
+	}
 	res := fault.ApiResult{}
-	diagnostic["ticket_attached"] = shared.Str(headers["X-Aliyun-Captcha-Verify-Param"]) != ""
+	diagnostic["ticket_attached"] = ticket.param != ""
 	if verificationFailure == nil {
 		if e := a.markPendingClaim(r, plan, trigger); e != nil {
 			return nil, e
@@ -220,9 +215,10 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 		}
 		diagnostic["initial_http_status"], diagnostic["http_status"] = res.Status, res.Status
 	}
-	if captchasdk.ClaimResponseRequiresVerification(res) {
-		if shared.Str(headers["X-Aliyun-Captcha-Verify-Param"]) != "" {
-			a.rejectCaptchaVerification(sdkVerification)
+	challenge := captchasdk.ClaimResponseRequiresVerification(res)
+	if challenge {
+		if ticket.param != "" {
+			a.rejectCaptchaTicket(ticket)
 			if failure := fault.ApiResponseFailure(res); failure.Code == "F014" || failure.Code == "F020" {
 				a.invalidateCaptchaScene(a.captchaSceneKey(ctx))
 			}
@@ -232,12 +228,14 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	}
 	data := shared.Obj(res.JSON["data"])
 	p := shared.Obj(data["plan"])
-	ok := res.Status == 200 && shared.CodeIs(res.JSON["code"], 0) && len(p) > 0
+	accepted := res.OK && shared.CodeIs(res.JSON["code"], 0)
+	ok := accepted && len(p) > 0
+	missingPlan := accepted && len(p) == 0
 	var code any
 	if raw := shared.First(shared.Obj(res.JSON["error"])["code"], res.JSON["code"]); raw != nil {
 		code = shared.Str(raw)
 	}
-	if verificationFailure == nil && (res.Status >= 500 || res.Status == 408 || (res.Status == 200 && code == nil) || (res.OK && shared.CodeIs(res.JSON["code"], 0) && len(p) == 0)) {
+	if verificationFailure == nil && (res.Status >= 500 || res.Status == 408 || (res.Status == 200 && code == nil) || missingPlan) {
 		if confirmed, confirmErr := a.reconcilePendingClaim(context.WithoutCancel(ctx), r, plan, trigger); confirmErr != nil || confirmed != nil {
 			return confirmed, confirmErr
 		}
@@ -252,11 +250,11 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			// short message hides the claim endpoint's actual business error.
 			diagnostic["upstream_error"] = fault.FailureDetail(failure)
 		}
-		if res.OK && shared.CodeIs(res.JSON["code"], 0) && len(p) == 0 {
+		if missingPlan {
 			failure = &fault.Failure{Kind: "server", Code: "claim_invalid_response", Message: "领取响应缺少卡片信息，请刷新领取状态"}
 		}
 	}
-	requiresVerification := !completed && captchasdk.ClaimResponseRequiresVerification(res)
+	requiresVerification := !completed && challenge
 	if alreadyClaimed {
 		message = "该账号已领取过"
 	} else if verificationFailure != nil {
@@ -321,9 +319,6 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 		// The upstream result still stands. The transaction leaves the marker for reconciliation.
 		a.log.Printf("领取结果保存失败: %v", logErr)
 	}
-	if ok {
-		a.acceptCaptchaVerification(ctx, &sdkVerification)
-	}
 	if completed {
 		a.invalidateClaimBalance(id, true)
 	}
@@ -353,11 +348,7 @@ func countsAsNewClaim(result shared.M) bool {
 	return shared.Truth(result["ok"]) && !shared.Truth(result["external_claim"])
 }
 
-func (a *App) claimBatchAccounts(ctx context.Context) ([]any, error) {
-	return a.queryRows(ctx, "SELECT * FROM accounts WHERE status IN ('active','unverified','cooldown') ORDER BY created_at,id")
-}
-
-func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time) (result shared.M, err error) {
+func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time) (shared.M, error) {
 	if !a.claimBatchMu.TryLock() {
 		return shared.M{"checked": 0, "claimed": 0, "results": []any{}, "in_progress": true}, nil
 	}
@@ -371,15 +362,11 @@ func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time
 	}
 	checked, claimed := 0, 0
 	results := []any{}
-	for _, v := range accounts {
+	for r := range accounts {
 		if ctx.Err() != nil {
 			break
 		}
-		r := shared.Obj(v)
 		id := shared.Str(r["id"])
-		if a.accountTokens(r)["zcode_jwt"] == "" {
-			continue
-		}
 		checked++
 		p, e := a.preview(ctx, r, false)
 		if e != nil {
@@ -391,20 +378,23 @@ func (a *App) runClaimBatch(ctx context.Context, dry bool, scheduledAt time.Time
 		}
 		for _, v := range shared.Arr(p["plans"]) {
 			plan := shared.Str(shared.Obj(v)["plan_id"])
+			entry := shared.M{"account": id, "plan_id": plan}
 			if dry {
-				results = append(results, shared.M{"account": id, "plan_id": plan, "would_claim": true})
+				entry["would_claim"] = true
+				results = append(results, entry)
 				continue
 			}
 			res, e := a.claim(ctx, id, plan, "auto", nil)
+			// Preserve confirmation and retry fields alongside the batch error.
+			entry = shared.Merge(res, entry)
+			results = append(results, entry)
 			if e != nil {
-				// Preserve confirmation and retry fields alongside the batch error.
-				results = append(results, shared.Merge(res, shared.M{"account": id, "plan_id": plan, "error": e.Error()}))
+				entry["error"] = e.Error()
 				break
 			}
 			if countsAsNewClaim(res) {
 				claimed++
 			}
-			results = append(results, shared.Merge(res, shared.M{"account": id, "plan_id": plan}))
 			if !shared.Truth(res["ok"]) && (shared.Truth(res["requires_verification"]) || res["failure_kind"] == "account_risk" || res["failure_kind"] == "auth" || res["failure_kind"] == "network" || res["failure_kind"] == "rate_limit") {
 				break
 			}

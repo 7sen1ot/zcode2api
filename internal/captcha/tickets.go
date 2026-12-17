@@ -14,26 +14,11 @@ const (
 	CaptchaTicketSafetyMargin = 5 * time.Second
 )
 
-// An explicit 0 disables prefetch; an absent setting keeps the default.
-func CaptchaTicketTTL(options shared.M) time.Duration {
-	raw, present := options["ticket_ttl_ms"]
-	if !present {
-		return 75 * time.Second
-	}
-	value := shared.Num(raw)
-	if value <= 0 {
-		return 0
-	}
-	return min(max(time.Duration(value)*time.Millisecond, 30*time.Second), MaxTicketTTL)
-}
-
 const (
-	CaptchaPurposeInference      = "inference"
 	CaptchaPurposeClaim          = "claim"
 	CaptchaPurposeBatchClaim     = "batch_claim"
 	CaptchaPurposeScheduledClaim = "scheduled_claim"
-	CaptchaPrefetchDemandWindow  = 30 * time.Second
-	MaxCaptchaPools              = 128
+	MaxCaptchaSessions           = 128
 )
 
 func CaptchaScopeChanged() *fault.Failure {

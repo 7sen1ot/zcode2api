@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	accountdata "zcode2api/internal/account"
-	captchasdk "zcode2api/internal/captcha"
 	"zcode2api/internal/fault"
 	wire "zcode2api/internal/protocol"
 	routing "zcode2api/internal/proxy"
@@ -23,6 +23,14 @@ import (
 )
 
 type contentBuffer struct{ text, thinking, signature, partial strings.Builder }
+
+func opaqueContentBlock(block shared.M) bool {
+	switch shared.Str(block["type"]) {
+	case "", "text", "thinking", "tool_use":
+		return false
+	}
+	return true
+}
 
 var errStopSSE = errors.New("message_stop")
 
@@ -66,12 +74,124 @@ func watchStreamIdle(timeout time.Duration, cancel context.CancelCauseFunc) (fun
 	return progress, stop
 }
 
-func readModelErrorBody(r io.Reader, limit int64) ([]byte, error) {
+func readModelBody(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(body)) > limit {
-		return body[:limit], errors.New("上游错误响应体超过读取上限")
+		return body[:limit], errors.New("上游响应体超过读取上限")
 	}
 	return body, err
+}
+
+// Proxies sometimes replace the media type. Look only as far as the first
+// field, leaving the original bytes for the SSE or JSON decoder.
+func modelResponseFormat(body *bufio.Reader, contentType string) (stream, jsonObject bool) {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	stream = strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+	for n := 1; n <= body.Size(); n++ {
+		prefix, err := body.Peek(n)
+		if err != nil {
+			break
+		}
+		switch prefix[n-1] {
+		case '\r', '\n', ' ', '\t':
+			continue
+		case 0xef:
+			if bom, _ := body.Peek(3); n == 1 && bytes.Equal(bom, []byte("\xef\xbb\xbf")) {
+				n = 3
+				continue
+			}
+		case '{':
+			return false, true
+		case ':':
+			return true, false
+		case 'd', 'e', 'i', 'r':
+			if !stream {
+				field, _ := body.Peek(n + 5)
+				start := string(field[n-1:])
+				stream = strings.HasPrefix(start, "data:") || strings.HasPrefix(start, "event:") || strings.HasPrefix(start, "id:") || strings.HasPrefix(start, "retry:")
+			}
+		}
+		break
+	}
+	return stream, false
+}
+
+func validModelMessage(message shared.M) bool {
+	blocks, ok := message["content"].([]any)
+	if !ok || message["type"] != "message" || message["role"] != "assistant" || message["error"] != nil {
+		return false
+	}
+	for _, value := range blocks {
+		block := shared.Obj(value)
+		kind, _ := block["type"].(string)
+		if kind == "" {
+			return false
+		}
+		if kind == "text" || kind == "thinking" {
+			if _, ok := block[kind].(string); !ok {
+				return false
+			}
+		}
+		if wire.IsToolUseBlock(kind) {
+			// Only real SSE starts can omit input pending later deltas.
+			if _, ok := block["input"].(shared.M); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// A completed Messages response can arrive even when stream=true. Feed it
+// through the normal block, tool, stop-reason and usage checks exactly once.
+func consumeModelMessage(message shared.M, nativeStream bool, consume func(shared.M, wire.Frame) error) error {
+	send := func(event shared.M) error {
+		var frame wire.Frame
+		if nativeStream {
+			frame.Raw = "event: " + shared.Str(event["type"]) + "\ndata: " + shared.JSON(event) + "\n\n"
+		}
+		return consume(event, frame)
+	}
+	blocks := shared.Arr(message["content"])
+	delta := shared.M{"stop_reason": message["stop_reason"]}
+	shared.CopyFields(delta, message, "stop_sequence")
+	message["content"], message["stop_reason"], message["stop_sequence"] = []any{}, nil, nil
+	if err := send(shared.M{"type": "message_start", "message": message}); err != nil {
+		return err
+	}
+	for i, value := range blocks {
+		block := shared.Obj(value)
+		kind := shared.Str(block["type"])
+		// Native SDKs expose generated content through their delta iterators.
+		var part shared.M
+		if nativeStream {
+			switch {
+			case (kind == "text" || kind == "thinking") && block[kind] != "":
+				part = shared.M{"type": kind + "_delta", kind: block[kind]}
+				block[kind] = ""
+			case wire.IsToolUseBlock(kind) && len(shared.Obj(block["input"])) > 0:
+				part = shared.M{"type": "input_json_delta", "partial_json": shared.JSON(block["input"])}
+				block["input"] = shared.M{}
+			}
+		}
+		if err := send(shared.M{"type": "content_block_start", "index": i, "content_block": block}); err != nil {
+			return err
+		}
+		if part != nil {
+			if err := send(shared.M{"type": "content_block_delta", "index": i, "delta": part}); err != nil {
+				return err
+			}
+		}
+		if err := send(shared.M{"type": "content_block_stop", "index": i}); err != nil {
+			return err
+		}
+	}
+	end := shared.M{"type": "message_delta", "delta": delta}
+	shared.CopyFields(end, message, "usage")
+	if err := send(end); err != nil {
+		return err
+	}
+	return send(shared.M{"type": "message_stop"})
 }
 
 // Execution evidence is meaningful even when the response ends prematurely.
@@ -111,12 +231,14 @@ func modelErrorOutcome(f *fault.Failure, rawUsage shared.M, complete bool) fault
 }
 
 func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions, attempts *[]attemptUsage) (result *wire.Result, failure *fault.Failure) {
-	initial := attemptTrace{AccountID: shared.Str(account["id"]), Stage: "admission", Delivery: fault.InferenceNotSent}
-	step := initial
+	step := attemptTrace{AccountID: shared.Str(account["id"]), Stage: "admission", Delivery: fault.InferenceNotSent}
 	defer func() { o.Timing.finishStep(step, failure) }()
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	params := shared.Obj(a.configValue("http"))
+	totalTimeout := shared.Ms(params["total_timeout_ms"])
+	firstTokenTimeout := shared.Ms(params["first_token_timeout_ms"])
+	idleTimeout := shared.Ms(params["idle_timeout_ms"])
 	timers := []*time.Timer{}
 	timer := func(code, label string, d time.Duration) *time.Timer {
 		if d <= 0 {
@@ -126,9 +248,9 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		timers = append(timers, t)
 		return t
 	}
-	timer("inference_timeout", "上游推理超时", shared.Ms(params["total_timeout_ms"]))
-	firstTimer := timer("first_token_timeout", "上游首字超时", shared.Ms(params["first_token_timeout_ms"]))
-	refreshIdle, stopIdle := watchStreamIdle(shared.Ms(params["idle_timeout_ms"]), cancel)
+	timer("inference_timeout", "上游推理超时", totalTimeout)
+	firstTimer := timer("first_token_timeout", "上游首字超时", firstTokenTimeout)
+	refreshIdle, stopIdle := watchStreamIdle(idleTimeout, cancel)
 	defer stopIdle()
 	admission := timer("retry_budget_exhausted", "故障重试超时", o.Admission)
 	defer func() {
@@ -147,15 +269,11 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if firstTimer != nil {
 			firstTimer.Stop()
 		}
-		if admission != nil {
-			admission.Stop()
-		}
 	}
 	var usage shared.M
-	var attempt *attemptUsage
 	var res *http.Response
 	upstreamAttempted := false
-	requestDetail := shared.M{}
+	var requestDetail shared.M
 	var requestSecrets []string
 	defer func() {
 		if failure == nil {
@@ -179,7 +297,21 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		}
 		if res != nil && !failure.LocalOnly {
 			failure.Detail["http_status"] = res.StatusCode
-			failure.Detail["response_headers"] = fault.FailureResponseHeaders(res.Header, requestSecrets...)
+			// ParsedHTTPFailure already filtered these headers with the same secrets.
+			headers, ok := failure.Detail["response_headers"].(shared.M)
+			if !ok {
+				headers = fault.FailureResponseHeaders(res.Header, requestSecrets...)
+				failure.Detail["response_headers"] = headers
+			}
+			if id := shared.First(headers["X-Request-Id"], headers["Request-Id"]); id != nil {
+				failure.Detail["request_id"] = id
+			}
+			if id := headers["X-Query-Id"]; id != nil {
+				failure.Detail["query_id"] = id
+			}
+			if step.TraceID != "" {
+				failure.Detail["trace_id"] = step.TraceID
+			}
 		}
 		if len(usage) > 0 {
 			// Preserve reported usage without filling in missing counters.
@@ -217,9 +349,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		o.SessionID,
 	)
 	upstreamBody := shared.Merge(o.Upstream.Body, shared.M{"metadata": metadata})
-	webSearchBeta := wire.NeedsWebSearchBeta(upstreamBody, o.Protocol)
-	beta := anthropicBetaHeader(o.AnthropicBeta, webSearchBeta)
-	requestID := shared.UUID()
+	beta := anthropicBetaHeader(o.AnthropicBeta, o.WebSearchBeta)
 	ctx, release, e := a.pinOutboundProxy(ctx, account)
 	if e != nil {
 		return nil, routing.AsProxyFailure(e)
@@ -227,100 +357,81 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	defer release()
 	scope := a.upstreamScope(ctx, account, a.origin, true)
 	scope.inference = true
-	scope.model = a.modelCooldownKey(shared.Str(account["id"]), o.Model)
+	scope.model = modelCooldownKey(scope.account, o.Model)
 	ctx, finish, gateFailure := a.beginUpstreamRequest(ctx, scope)
 	if gateFailure != nil {
 		return nil, gateFailure
 	}
 	defer func() { a.prepareProxyFailover(ctx, failure) }()
 	defer func() { finish(failure) }()
-	var verification captchaVerification
-	defer func() {
-		if failure != nil {
-			a.rejectCaptchaVerification(verification)
-		}
-	}()
-	client, e := a.client(ctx)
+	client, e := a.upstreamClient(upstreamClientKey{proxy: routing.SelectedProxy(ctx), inference: true})
 	if e != nil {
 		return nil, &fault.Failure{Kind: "invalid", Message: e.Error()}
 	}
-	var encodedBody []byte
-	for verificationAttempt := 0; ; verificationAttempt++ {
-		step.Stage = "verification"
-		var f *fault.Failure
-		verification, f = a.captchaHeaders(ctx, account, captchasdk.CaptchaPurposeInference, verificationAttempt > 0)
-		if f != nil {
-			return nil, f
+	req, err := http.NewRequestWithContext(ctx, "POST", a.origin+"/api/v1/zcode-plan/anthropic/v1/messages", bytes.NewReader(shared.JSONBytes(upstreamBody)))
+	if err != nil {
+		return nil, &fault.Failure{Message: err.Error()}
+	}
+	step.Stage = "credential"
+	current, token, tokenFailure := a.currentAccountCredential(ctx, step.AccountID, true)
+	if tokenFailure != nil {
+		return nil, tokenFailure
+	}
+	if !sameAccountSnapshot(current, account) {
+		return nil, &fault.Failure{Kind: "server", Code: "account_snapshot_changed", Retryable: true, LocalOnly: true, Message: "账号凭据或出站配置已更新，需重新调度"}
+	}
+	if accountdata.LoginJWTExpiredAt(accountdata.JwtExpiresAt(token), shared.NowMS()) {
+		return nil, &fault.Failure{Kind: "auth", Code: "login_expired", Status: 401, Message: "ZCode 登录已过期，请重新授权"}
+	}
+	// This endpoint accepts the JSON body without a media type. Keep the configured
+	// app version and send the credential only once.
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Zcode-App-Version", a.zcodeVersion())
+	req.Header["User-Agent"] = nil // Suppress net/http's default User-Agent.
+	if beta != "" {
+		req.Header.Set("Anthropic-Beta", beta)
+	}
+	if o.Source.ForwardAttribution {
+		req.Header.Set("X-Zcode-Session-Type", o.Source.SessionType)
+		if o.Source.QuerySource != "" {
+			req.Header.Set("X-Zcode-Query-Source", o.Source.QuerySource)
 		}
-		if encodedBody == nil {
-			// Verification changes headers, not the immutable model payload.
-			encodedBody = shared.JSONBytes(upstreamBody)
+	}
+	step.Stage = "key_admission"
+	if denied := a.authorizeDispatch(ctx, o, step.AccountID); denied != nil {
+		return nil, denied
+	}
+	requestDetail = shared.M{"session_id": o.SessionID, "session_type": o.Source.SessionType, "query_source": o.Source.QuerySource, "template_mode": o.Source.Template.Mode}
+	requestSecrets = []string{token}
+	step.Stage, step.Delivery = "transport", fault.InferenceUnknown
+	*attempts = append(*attempts, attemptUsage{AccountID: step.AccountID, State: "unknown"})
+	attempt := &(*attempts)[len(*attempts)-1]
+	upstreamAttempted = true
+	o.Timing.sent = time.Now()
+	// The configured net/http Transport calls GotConn before it can write
+	// the model POST, including on reused connections and HTTP/2 streams.
+	var gotConn atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
+	res, e = client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	if e != nil {
+		if _, standard := client.Transport.(*http.Transport); standard && !gotConn.Load() {
+			step.Delivery = fault.InferenceNotSent
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", a.origin+"/api/v1/zcode-plan/anthropic/v1/messages", bytes.NewReader(encodedBody))
-		if err != nil {
-			return nil, &fault.Failure{Message: err.Error()}
-		}
-		step.Stage = "credential"
-		current, token, tokenFailure := a.currentAccountCredential(ctx, shared.Str(account["id"]), true)
-		if tokenFailure != nil {
-			return nil, tokenFailure
-		}
-		if !sameAccountSnapshot(current, account) {
-			return nil, &fault.Failure{Kind: "server", Code: "account_snapshot_changed", Retryable: true, LocalOnly: true, Message: "账号凭据或出站配置已更新，需重新调度"}
-		}
-		if accountdata.LoginJWTExpiredAt(accountdata.JwtExpiresAt(token), shared.NowMS()) {
-			return nil, &fault.Failure{Kind: "auth", Code: "login_expired", Status: 401, Message: "ZCode 登录已过期，请重新授权"}
-		}
-		if failure := validateCaptchaRequestToken(verification, account, token); failure != nil {
-			return nil, failure
-		}
-		req.Header = a.upstreamHeaders(token, o.SessionID, requestID, o.Source)
-		if beta != "" {
-			req.Header.Set("Anthropic-Beta", beta)
-		}
-		// Keep the source header and metadata tied to the account's existing
-		// device identity, as the official client does.
-		if device := shared.Str(account["device_mid"]); device != "" {
-			req.Header.Set("X-Device-Mid", device)
-		}
-		for key, values := range verification.Headers {
-			req.Header[key] = values
-		}
-		step.Stage = "key_admission"
-		if denied := a.authorizeDispatch(ctx, o, shared.Str(account["id"])); denied != nil {
-			return nil, denied
-		}
-		requestDetail = shared.M{"request_id": req.Header.Get("X-Request-Id"), "trace_id": req.Header.Get("X-Zcode-Trace-Id"), "query_id": req.Header.Get("X-Query-Id"), "session_id": o.SessionID, "session_type": o.Source.SessionType, "query_source": o.Source.QuerySource, "template_mode": o.Source.Template.Mode}
-		requestSecrets = append(requestSecrets, token, req.Header.Get("X-Aliyun-Captcha-Verify-Param"))
-		r.TraceID = req.Header.Get("X-Zcode-Trace-Id")
-		step.Stage, step.Delivery, step.TraceID = "transport", fault.InferenceUnknown, r.TraceID
-		*attempts = append(*attempts, attemptUsage{AccountID: shared.Str(account["id"]), State: "unknown"})
-		attempt = &(*attempts)[len(*attempts)-1]
-		upstreamAttempted = true
-		o.Timing.sent = time.Now()
-		// The configured net/http Transport calls GotConn before it can write
-		// the model POST, including on reused connections and HTTP/2 streams.
-		var gotConn atomic.Bool
-		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
-		res, e = client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
-		if e != nil {
-			if _, standard := client.Transport.(*http.Transport); standard && !gotConn.Load() {
-				step.Delivery = fault.InferenceNotSent
-			}
-			return nil, routing.TransportFailure(ctx, e)
-		}
-		step.Stage, step.Status = "http_response", res.StatusCode
-		refreshIdle()
-		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			// Accepted requests use the first-token timeout. Error responses and
-			// verification retries must still fit within the admission budget.
-			if admission != nil {
-				admission.Stop()
-			}
+		return nil, routing.TransportFailure(ctx, e)
+	}
+	step.Stage, step.Status = "http_response", res.StatusCode
+	// The upstream may return only a request ID. Use it to correlate logs for this attempt.
+	for _, name := range []string{"X-Zcode-Trace-Id", "X-Trace-Id", "Trace-Id", "X-Request-Id", "Request-Id"} {
+		if id := res.Header.Get(name); id != "" && len(id) <= 256 {
+			r.TraceID = fault.RedactSecrets(id, requestSecrets)
+			step.TraceID = r.TraceID
 			break
 		}
-		b, readError := readModelErrorBody(res.Body, 1<<20)
-		res.Body.Close()
+	}
+	refreshIdle()
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		b, readError := readModelBody(res.Body, 1<<20)
 		decoded := shared.ParseBytes(b, nil)
 		payload, parsed := decoded.(shared.M)
 		rawUsage := shared.Obj(payload["usage"])
@@ -347,68 +458,87 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		// a clean HTTP EOF. Keep the rate limit and withhold replay.
 		complete := res.StatusCode != http.StatusTooManyRequests || parsed
 		step.Delivery = modelErrorOutcome(failure, rawUsage, complete)
-		captchaMode := shared.Str(shared.Fallback(shared.Obj(a.configValue("http", "captcha"))["mode"], "off"))
-		if captchasdk.CaptchaExpired(failure) {
-			failure.Kind, failure.Retryable = "risk", false
-			if verification.Headers.Get("X-Aliyun-Captcha-Verify-Param") != "" {
-				a.rejectCaptchaVerification(verification)
-				if failure.Code == "F014" || failure.Code == "F020" {
-					a.invalidateCaptchaScene(a.captchaSceneKey(ctx))
-				}
-			} else {
-				a.prepareCaptchaChallenge(ctx)
-			}
-			if verificationAttempt == 0 && captchaMode != "off" && step.Delivery == fault.InferenceRejected {
-				o.Timing.finishStep(step, failure)
-				step = initial
-				res, upstreamAttempted, requestDetail = nil, false, nil
-				continue
-			}
-		}
 		return nil, failure
 	}
+	// Accepted requests use the first-token timeout from here on.
+	if admission != nil {
+		admission.Stop()
+	}
 	r.HTTPStatus = res.StatusCode
-	defer res.Body.Close()
-	if !strings.Contains(res.Header.Get("Content-Type"), "text/event-stream") {
-		body, readError := readModelErrorBody(res.Body, fault.FailureBodyLimit)
+	reader := bufio.NewReaderSize(res.Body, 512)
+	stream, jsonObject := modelResponseFormat(reader, res.Header.Get("Content-Type"))
+	var message shared.M
+	if !stream {
+		limit := int64(fault.FailureBodyLimit)
+		if jsonObject {
+			limit = upstreamJSONBodyLimit
+		}
+		body, readError := readModelBody(reader, limit)
 		if len(body) == 0 && readError == nil {
 			return nil, &fault.Failure{Status: http.StatusBadGateway, Code: "upstream_empty_response", Message: "上游结束响应，但未返回任何内容"}
 		}
 		decoded := shared.ParseBytes(body, nil)
 		payload := shared.Obj(decoded)
-		rawUsage := shared.Obj(payload["usage"])
-		attempt.record(rawUsage, false)
-		if readError == nil {
-			code := payload["code"]
-			if len(shared.Obj(payload["error"])) > 0 || shared.Str(payload["type"]) == "error" || code != nil && !shared.CodeIs(code, 0) && !shared.CodeIs(code, 200) {
+		refused := upstreamRefused(payload)
+		if readError == nil && !refused && validModelMessage(payload) {
+			// For a buffered message the final status is already known. Reject a
+			// truncated response before sending a single synthesized content event.
+			if reason, _ := payload["stop_reason"].(string); strings.TrimSpace(reason) == "" {
+				rawUsage := shared.Obj(payload["usage"])
+				attempt.record(rawUsage, false)
+				failure := &fault.Failure{Kind: "server", Status: http.StatusBadGateway, Code: "upstream_missing_stop_reason", Message: "上游结束响应时缺少有效的 stop_reason"}
+				step.Delivery = modelErrorOutcome(failure, rawUsage, false)
+				return nil, failure
+			}
+			message = payload
+		} else {
+			rawUsage := shared.Obj(payload["usage"])
+			attempt.record(rawUsage, false)
+			// A large JSON success is valid, but an oversized error must not
+			// expand diagnostics or become new evidence for replay.
+			if len(body) > fault.FailureBodyLimit {
+				body, decoded = nil, nil
+				if readError == nil {
+					readError = errors.New("上游错误响应体超过诊断上限")
+				}
+			}
+			if readError == nil && refused {
 				// A successful HTTP status can still carry a business refusal.
 				failure := fault.ParsedHTTPFailure(res, body, decoded, requestSecrets...)
 				failure.Detail["model_http_status"] = res.StatusCode
-				step.Delivery = modelErrorOutcome(failure, rawUsage, true)
+				blocks, list := payload["content"].([]any)
+				noContent := payload["content"] == nil || list && len(blocks) == 0
+				step.Delivery = modelErrorOutcome(failure, rawUsage, noContent)
 				return nil, failure
 			}
+			detail := shared.M{"body": fault.ParsedFailureBody(string(body), decoded, requestSecrets...)}
+			if readError != nil {
+				detail["read_error"] = fault.BoundedFailureText(readError.Error())
+			}
+			failure := &fault.Failure{Status: 502, Code: "upstream_invalid_content_type", Message: "上游未返回有效的 SSE 或消息", Detail: detail}
+			step.Delivery = modelErrorOutcome(failure, rawUsage, readError == nil)
+			return nil, failure
 		}
-		detail := shared.M{"body": fault.ParsedFailureBody(string(body), decoded, requestSecrets...)}
-		if readError != nil {
-			detail["read_error"] = fault.BoundedFailureText(readError.Error())
-		}
-		failure := &fault.Failure{Status: 502, Code: "upstream_invalid_content_type", Message: "上游未返回 SSE 响应", Detail: detail}
-		step.Delivery = modelErrorOutcome(failure, rawUsage, readError == nil)
-		return nil, failure
 	}
 	content := map[int]shared.M{}
 	step.Stage = "stream"
 	openBlocks := map[int]*contentBuffer{}
 	calls := map[int]shared.M{}
 	toolIDs := map[string]bool{}
+	// Chat streams consume deltas and Anthropic streams forward raw frames.
+	// Responses also needs ordered native blocks for continuation history.
+	keepBlocks := o.Protocol == "responses" || o.Protocol == "anthropic" && !o.Stream
+	keepChat := o.Protocol == "chat" && !o.Stream
 	var text, reasoning strings.Builder
 	nativePending := []wire.Frame{}
 	pendingBytes := 0
-	stopped, finalUsage := false, false
-	usage = shared.M{}
+	// A buffered message already includes the final provider counters. They
+	// remain valid even when a downstream write or local tool check fails.
+	stopped, finalUsage := false, !stream
+	usage = shared.Obj(message["usage"])
 	defer func() {
 		if failure != nil {
-			attempt.record(usage, stopped && finalUsage)
+			attempt.record(usage, !stream || stopped && finalUsage)
 		}
 	}()
 	hasOutput := false
@@ -429,8 +559,21 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		admit()
 	}
 	emit := func(ev wire.Event) error {
-		visibleOutput := ev.HasText() || ev.Type == "tool_start" || ev.Type == "web_search_start"
-		if visibleOutput {
+		hasText := ev.HasText()
+		if hasText {
+			if ev.Type == "text_delta" {
+				r.HasText = true
+				if keepChat || o.Protocol == "responses" {
+					text.WriteString(ev.Text)
+				}
+			} else {
+				r.HasReasoning = true
+				if keepChat {
+					reasoning.WriteString(ev.Text)
+				}
+			}
+		}
+		if hasText || ev.Type == "tool_start" || ev.Type == "web_search_start" {
 			o.Timing.observeOutput(ev.Type)
 			refreshIdle()
 			admit()
@@ -447,13 +590,11 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		return o.OnEvent(ev)
 	}
 	finishTool := func(idx int, block shared.M, raw string) error {
-		arguments := shared.First(block["input"], shared.M{})
-		if o.Tools != nil {
-			if err := o.Tools.ValidateCall(ctx, shared.Str(block["name"]), arguments); err != nil {
-				return err
-			}
+		arguments := block["input"]
+		if err := o.Tools.ValidateCall(ctx, shared.Str(block["name"]), arguments); err != nil {
+			return err
 		}
-		if raw == "" {
+		if raw == "" && o.Protocol != "anthropic" {
 			raw = shared.JSON(arguments)
 			if err := emit(wire.Event{Type: "tool_delta", Index: idx, Delta: raw}); err != nil {
 				return err
@@ -482,21 +623,21 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		}
 	}
 	streamActivity := false
-	readSSE := wire.ReadSSEData
-	if o.Stream && o.Protocol == "anthropic" {
-		readSSE = wire.ReadSSE
-	}
-	e = readSSE(res.Body, func(f wire.Frame) error {
+	nativeStream := o.Stream && o.Protocol == "anthropic"
+	consume := func(event shared.M, f wire.Frame) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if f.Data == "" {
-			return nil
-		}
-		v := shared.Parse(f.Data, nil)
-		event, ok := v.(map[string]any)
-		if !ok {
-			return &fault.Failure{Status: 502, Code: "upstream_invalid_sse_json", Message: "上游 SSE JSON 无效", Detail: shared.M{"body": fault.ParsedFailureBody(f.Data, v, requestSecrets...)}}
+		if event == nil {
+			if f.Data == "" {
+				return nil
+			}
+			decoded := shared.Parse(f.Data, nil)
+			var ok bool
+			event, ok = decoded.(shared.M)
+			if !ok {
+				return &fault.Failure{Status: 502, Code: "upstream_invalid_sse_json", Message: "上游 SSE JSON 无效", Detail: shared.M{"body": fault.ParsedFailureBody(f.Data, decoded, requestSecrets...)}}
+			}
 		}
 		typ := shared.Str(event["type"])
 		idx := int(shared.Integer(event["index"]))
@@ -513,34 +654,31 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if typ != "ping" {
 			streamActivity = true
 		}
+		// Each decoded frame owns its maps. Raw forwarding uses the original SSE bytes.
 		if typ == "message_start" {
-			r.Native = shared.Clone(shared.Obj(event["message"]))
-			maps.Copy(usage, shared.Obj(r.Native["usage"]))
-			if len(r.Native) > 0 {
-				a.acceptCaptchaVerification(ctx, &verification)
+			r.Native = shared.Obj(event["message"])
+			if stream {
+				maps.Copy(usage, shared.Obj(r.Native["usage"]))
 			}
 		}
 		if typ == "content_block_start" {
-			block := shared.Obj(event["content_block"])
+			b := shared.Obj(event["content_block"])
 			// Hosted calls and opaque native output are execution evidence for
 			// every client protocol, even when there is no public event to emit.
-			switch shared.Str(block["type"]) {
-			case "", "text", "thinking", "tool_use":
-			default:
-				if block["type"] == "server_tool_use" || len(block) > 1 {
-					nativeOutput()
-				}
+			if opaqueContentBlock(b) && (b["type"] == "server_tool_use" || len(b) > 1) {
+				nativeOutput()
 			}
 			if _, exists := content[idx]; exists {
 				return fault.ProviderFailure(shared.M{"message": "上游内容块重复开始"}, 502, "")
 			}
 			lastContentIndex = idx
-			b := shared.Clone(block)
 			content[idx] = b
 			buffer := &contentBuffer{}
-			buffer.text.WriteString(shared.Str(b["text"]))
-			buffer.thinking.WriteString(shared.Str(b["thinking"]))
-			buffer.signature.WriteString(shared.Str(b["signature"]))
+			if keepBlocks {
+				buffer.text.WriteString(shared.Str(b["text"]))
+				buffer.thinking.WriteString(shared.Str(b["thinking"]))
+				buffer.signature.WriteString(shared.Str(b["signature"]))
+			}
 			openBlocks[idx] = buffer
 			kind := shared.Str(b["type"])
 			if wire.IsToolUseBlock(kind) {
@@ -567,7 +705,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 					}
 				}
 			}
-			if o.Protocol == "responses" && webSearchBeta && b["type"] == "server_tool_use" && b["name"] == "web_search" {
+			if o.Protocol == "responses" && o.WebSearchBeta && b["type"] == "server_tool_use" && b["name"] == "web_search" {
 				id := shared.Str(b["id"])
 				hasOutput = true
 				if e := emit(wire.Event{Type: "web_search_start", ID: id}); e != nil {
@@ -575,16 +713,12 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 				}
 			}
 			if shared.Truth(b["text"]) {
-				s := shared.Str(b["text"])
-				text.WriteString(s)
-				if e := emit(wire.Event{Type: "text_delta", Index: idx, Text: s}); e != nil {
+				if e := emit(wire.Event{Type: "text_delta", Index: idx, Text: shared.Str(b["text"])}); e != nil {
 					return e
 				}
 			}
 			if shared.Truth(b["thinking"]) {
-				s := shared.Str(b["thinking"])
-				reasoning.WriteString(s)
-				if e := emit(wire.Event{Type: "reasoning_delta", Index: idx, Text: s}); e != nil {
+				if e := emit(wire.Event{Type: "reasoning_delta", Index: idx, Text: shared.Str(b["thinking"])}); e != nil {
 					return e
 				}
 			}
@@ -592,28 +726,35 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if typ == "content_block_delta" {
 			buffer := openBlocks[idx]
 			if buffer == nil {
-				return fault.ProviderFailure(shared.M{"message": "上游内容块缺少 start 事件"}, 502, "")
+				// Drop orphan deltas before forwarding raw frames to Anthropic clients.
+				return nil
 			}
 			b := content[idx]
 			d := shared.Obj(event["delta"])
 			switch shared.Str(d["type"]) {
 			case "text_delta":
 				s := shared.Str(d["text"])
-				buffer.text.WriteString(s)
-				text.WriteString(s)
+				if keepBlocks {
+					buffer.text.WriteString(s)
+				}
 				if e := emit(wire.Event{Type: "text_delta", Index: idx, Text: s}); e != nil {
 					return e
 				}
 			case "thinking_delta":
 				s := shared.Str(d["thinking"])
-				buffer.thinking.WriteString(s)
-				reasoning.WriteString(s)
+				if keepBlocks {
+					buffer.thinking.WriteString(s)
+				}
 				if e := emit(wire.Event{Type: "reasoning_delta", Index: idx, Text: s}); e != nil {
 					return e
 				}
 			case "signature_delta":
 				if signature := shared.Str(d["signature"]); signature != "" {
-					buffer.signature.WriteString(signature)
+					if keepBlocks {
+						buffer.signature.WriteString(signature)
+					} else if o.Protocol == "anthropic" && opaqueContentBlock(b) {
+						hasOutput = true
+					}
 					nativeOutput()
 				}
 			case "citations_delta":
@@ -634,13 +775,16 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 		if typ == "content_block_stop" {
 			buffer := openBlocks[idx]
 			if buffer == nil {
-				return fault.ProviderFailure(shared.M{"message": "上游内容块缺少 start 事件"}, 502, "")
+				// Ignore stops for missing or already closed blocks.
+				return nil
 			}
 			delete(openBlocks, idx)
 			b := content[idx]
-			for field, value := range map[string]*strings.Builder{"text": &buffer.text, "thinking": &buffer.thinking, "signature": &buffer.signature} {
-				if value.Len() > 0 || b[field] != nil {
-					b[field] = value.String()
+			if keepBlocks {
+				for field, value := range map[string]*strings.Builder{"text": &buffer.text, "thinking": &buffer.thinking, "signature": &buffer.signature} {
+					if value.Len() > 0 || b[field] != nil {
+						b[field] = value.String()
+					}
 				}
 			}
 			kind := shared.Str(b["type"])
@@ -694,7 +838,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 				}
 			}
 		}
-		if typ == "message_delta" || typ == "message_stop" {
+		if stream && (typ == "message_delta" || typ == "message_stop") {
 			if delta := shared.Obj(event["usage"]); len(delta) > 0 && wire.MergeUsageDelta(usage, delta) {
 				finalUsage = true
 			}
@@ -719,7 +863,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 				return &fault.Failure{
 					Kind: "server", Status: http.StatusBadGateway, Code: "upstream_missing_stop_reason",
 					Message: "上游结束响应时缺少有效的 stop_reason",
-					Detail:  shared.M{"has_output_text": text.Len() > 0, "has_reasoning_text": reasoning.Len() > 0, "tool_calls_seen": len(toolIDs)},
+					Detail:  shared.M{"has_output_text": r.HasText, "has_reasoning_text": r.HasReasoning, "tool_calls_seen": len(toolIDs)},
 				}
 			}
 			if len(r.IncompleteCalls) > 0 && !r.Incomplete() {
@@ -747,14 +891,10 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 					return e
 				}
 			}
-			hasOutput = hasOutput || text.Len() > 0 || reasoning.Len() > 0 || len(r.IncompleteCalls) > 0
+			hasOutput = hasOutput || r.HasText || r.HasReasoning || len(r.IncompleteCalls) > 0
 			if !hasOutput && o.Protocol == "anthropic" {
 				for _, block := range content {
-					switch shared.Str(block["type"]) {
-					case "", "text", "thinking", "tool_use":
-						continue
-					}
-					if len(block) > 1 {
+					if len(block) > 1 && opaqueContentBlock(block) {
 						hasOutput = true
 						break
 					}
@@ -765,7 +905,7 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 			}
 			admit()
 		}
-		if o.Stream && o.Protocol == "anthropic" {
+		if nativeStream {
 			if step.Delivery == fault.InferenceStarted {
 				for _, p := range nativePending {
 					if e := emit(wire.Event{Type: "native_event", Frame: p}); e != nil {
@@ -790,7 +930,18 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 			return errStopSSE
 		}
 		return nil
-	})
+	}
+	if message != nil {
+		e = consumeModelMessage(message, nativeStream, consume)
+	} else {
+		readSSE := wire.ReadSSEData
+		if nativeStream {
+			readSSE = wire.ReadSSE
+		}
+		e = readSSE(reader, func(f wire.Frame) error {
+			return consume(nil, f)
+		})
+	}
 	if e != nil && e != errStopSSE {
 		if f, ok := e.(*fault.Failure); ok {
 			return nil, f
@@ -800,14 +951,16 @@ func (a *App) inferHTTP(parent context.Context, account shared.M, o inferOptions
 	if !stopped {
 		return nil, &fault.Failure{Status: 502, Code: "truncated_stream", Kind: "server", Message: "上游事件流提前结束，缺少 message_stop", Retryable: true}
 	}
-	blocks := []any{}
-	for _, i := range slices.Sorted(maps.Keys(content)) {
-		blocks = append(blocks, content[i])
-		if call := calls[i]; call != nil {
-			r.Calls = append(r.Calls, call)
+	if keepBlocks {
+		blocks := make([]any, 0, len(content))
+		for _, i := range slices.Sorted(maps.Keys(content)) {
+			blocks = append(blocks, content[i])
 		}
+		r.Native["content"], r.Native["usage"] = blocks, usage
 	}
-	r.Native["content"], r.Native["usage"] = blocks, usage
+	for _, i := range slices.Sorted(maps.Keys(calls)) {
+		r.Calls = append(r.Calls, calls[i])
+	}
 	r.Text, r.Reasoning = text.String(), reasoning.String()
 	if responseOutput != nil {
 		r.Output = responseOutput.Finish(r)

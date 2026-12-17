@@ -76,7 +76,8 @@ func (o *ResponseOutput) OnEvent(e Event) error {
 	case "content_end":
 		o.finishContent(e)
 	case "tool_start":
-		d := o.catalog.definition(e.Name)
+		// The upstream reader checks declared names before emitting tool_start.
+		d := o.catalog.ByName[e.Name]
 		p := o.addItem(d.startItem(d.responseItemID(), e.ID))
 		o.calls[e.Index] = responseCall{outputPosition: p, callID: e.ID, definition: d}
 	case "tool_delta":
@@ -170,20 +171,19 @@ func (o *ResponseOutput) finishCall(e Event) error {
 		o.finishItem(call.index, d.incompleteItem(call.id, call.callID, e.Delta))
 		return nil
 	}
-	var arguments any = e.Delta
+	item := d.startItem(call.id, call.callID)
+	item["status"] = "completed"
 	if d.Kind == "custom" {
-		arguments = e.Block["input"]
-	}
-	item, err := d.completedItem(call.id, call.callID, arguments)
-	if err != nil {
-		return err
-	}
-	if d.Kind == "custom" {
-		// The upstream reader has validated the complete input and its grammar.
-		o.event("response.custom_tool_call_input.delta", call.fields(shared.M{"delta": item["input"]}))
-		o.event("response.custom_tool_call_input.done", call.fields(shared.M{"input": item["input"]}))
+		input, err := customToolInput(e.Block["input"])
+		if err != nil {
+			return err
+		}
+		item["input"] = input
+		o.event("response.custom_tool_call_input.delta", call.fields(shared.M{"delta": input}))
+		o.event("response.custom_tool_call_input.done", call.fields(shared.M{"input": input}))
 	} else {
-		o.event("response.function_call_arguments.done", call.fields(shared.M{"name": d.Name, "arguments": item["arguments"]}))
+		item["arguments"] = e.Delta
+		o.event("response.function_call_arguments.done", call.fields(shared.M{"name": d.Name, "arguments": e.Delta}))
 	}
 	o.finishItem(call.index, item)
 	return nil

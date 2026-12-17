@@ -36,11 +36,14 @@ func JSONSize(v any) int {
 }
 
 func Parse(s any, d any) any {
-	return parseJSON(strings.NewReader(Str(s)), d)
+	return parseJSON(strings.NewReader(strings.TrimPrefix(Str(s), "\ufeff")), d)
 }
 
+// Some Windows editors and upstreams prefix UTF-8 JSON with a byte order mark.
+func TrimJSONBOM(b []byte) []byte { return bytes.TrimPrefix(b, []byte("\ufeff")) }
+
 func ParseBytes(b []byte, d any) any {
-	return parseJSON(bytes.NewReader(b), d)
+	return parseJSON(bytes.NewReader(TrimJSONBOM(b)), d)
 }
 
 func parseJSON(reader io.Reader, d any) any {

@@ -5,7 +5,7 @@ function enhanceSelects(root) {
     if (selectControls.has(select)) { syncSelect(select); return; }
     const labels = [...new Set([...select.labels, select.closest('label')].filter(Boolean))];
     const labelContent = labels[0]?.cloneNode(true);
-    labelContent?.querySelectorAll('select, input, button, small, .info-tip').forEach(node => node.remove());
+    labelContent?.querySelectorAll('select, input, button, small').forEach(node => node.remove());
     const label = select.getAttribute('aria-label') || labelContent?.textContent.trim() || '选择选项';
     const id = `select-list-${++selectId}`;
     const wrapper = document.createElement('span');
@@ -51,7 +51,9 @@ function enhanceSelects(root) {
         item.setAttribute('role', 'option'); item.setAttribute('aria-selected', String(index === select.selectedIndex));
         if (disabled(option)) item.setAttribute('aria-disabled', 'true');
         item.classList.toggle('is-active', index === active);
-        const text = document.createElement('span'); text.textContent = option.textContent; item.append(text);
+        const text = document.createElement('span');
+        text.className = 'text-clip'; text.textContent = option.textContent; text.title = option.textContent;
+        item.append(text);
         if (index === select.selectedIndex) item.insertAdjacentHTML('beforeend', '<span class="select-check" aria-hidden="true">✓</span>');
         items.set(index, item); list.append(item);
       }
@@ -78,6 +80,7 @@ function enhanceSelects(root) {
       if (searchable) { panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', label); }
       else { panel.removeAttribute('role'); panel.removeAttribute('aria-label'); }
       trigger.disabled = select.matches(':disabled'); value.textContent = select.selectedOptions[0]?.textContent || '请选择';
+      value.title = value.textContent;
       for (const name of ['aria-labelledby', 'aria-describedby', 'aria-invalid']) {
         if (select.hasAttribute(name)) trigger.setAttribute(name, select.getAttribute(name));
         else trigger.removeAttribute(name);
@@ -136,7 +139,7 @@ function enhanceSelects(root) {
         event.preventDefault();
         if (panel.hidden) { open(); return; }
         const indices = enabled(), current = indices.indexOf(active);
-        active = event.key === 'Home' ? indices[0] : event.key === 'End' ? indices.at(-1) : indices[Math.max(0, Math.min(indices.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))];
+        active = event.key === 'Home' ? indices[0] : event.key === 'End' ? indices[indices.length - 1] : indices[Math.max(0, Math.min(indices.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))];
         paint(); return;
       }
       if ((event.key === 'Enter' || (!editing && event.key === ' ')) && !panel.hidden) { event.preventDefault(); choose(active); return; }

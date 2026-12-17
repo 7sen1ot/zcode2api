@@ -8,24 +8,24 @@ const Z2ARegistration = (() => {
   function open(groups) {
     if (current) return;
     const form = h(`<form class="dialog-form registration-form">
-      <p class="dialog-intro">注册 Z.ai 账号，成功后自动加入账号列表并查询额度。关闭此窗口后任务仍会继续，可重新打开查看进度。</p>
       <fieldset class="registration-fields" disabled>
         <div class="dialog-grid">
           <label class="dialog-field">目标账号数<input name="count" type="number" min="1" max="1000" step="1" value="5" required></label>
           <label class="dialog-field">并发数量<input name="workers" type="number" min="1" max="20" step="1" value="3" required></label>
           <label class="dialog-field">邮箱服务<select name="mail"><option value="auto">自动选择</option><option value="cf">Cloudflare 邮箱</option><option value="buzz">Buzz 邮箱</option><option value="mailtm">mail.tm</option></select></label>
           <label class="dialog-field">目标分组<select name="group_id"><option value="">自动分配</option>${groups.filter(group => !group.family_filter || group.family_filter === 'zai').map(group => `<option value="${esc(group.id)}">${esc(group.name)}</option>`).join('')}</select></label>
-          <label class="dialog-field registration-wide">注册网络<select name="network"><option value="direct">本机直连</option><option value="pool">本项目代理池</option><option value="url">指定代理</option><option value="provider">代理服务商</option></select></label>
+          <label class="dialog-field registration-wide">注册网络<select name="network"><option value="direct">服务端直连</option><option value="pool">本项目代理池</option><option value="url">指定代理</option><option value="provider">代理服务商</option></select></label>
           <label class="dialog-field registration-wide" data-proxy-url hidden>代理地址<input name="proxy_url" type="text" autocomplete="off" spellcheck="false" placeholder="http://主机:端口" disabled></label>
           <label class="dialog-field registration-wide" data-proxy-provider hidden>代理服务商<select name="proxy_provider" disabled><option value="nov">Nov</option><option value="kdl">快代理</option></select></label>
         </div>
-        <p class="dialog-intro" data-network-hint></p>
         <details class="registration-advanced">
           <summary class="disclosure-link">高级设置</summary>
           <div class="dialog-grid">
             <label class="dialog-field registration-wide">Python 路径<input name="python_path" type="text" autocomplete="off" spellcheck="false" placeholder="留空自动查找"></label>
-            <label class="dialog-field registration-wide">注册配置文件<input name="env_path" type="text" autocomplete="off" spellcheck="false" placeholder="默认读取数据目录下 registration/.env"></label>
-            <p class="dialog-intro registration-wide">路径指向运行服务的机器。邮箱与代理服务商的凭据从注册配置读取；浏览器复用设置页的 Playwright 配置，所需 Python 客户端会在首次注册前自动准备。</p>
+            <div class="dialog-field registration-wide">
+              <div class="field-label"><label for="registration-env-path">注册配置文件</label></div>
+              <input id="registration-env-path" name="env_path" type="text" autocomplete="off" spellcheck="false" placeholder="默认读取数据目录下 registration/.env">
+            </div>
             <label class="dialog-field">最多尝试次数<input name="max_attempts" type="number" min="1" max="3000" step="1" placeholder="自动计算"></label>
             <label class="dialog-field">启动间隔（秒）<input name="stagger_sec" type="number" min="0" max="60" step="1" value="3" required></label>
             <label class="dialog-field">单次超时（秒）<input name="timeout_sec" type="number" min="30" max="900" step="1" value="300" required></label>
@@ -38,7 +38,7 @@ const Z2ARegistration = (() => {
         <div data-progress hidden>
           <progress value="0" max="1" aria-label="账号注册目标完成进度"></progress>
           <p class="dialog-intro" data-counts></p>
-          <p class="dialog-intro" data-reason></p>
+          <p class="dialog-intro" data-reason hidden></p>
           <details class="registration-results" hidden><summary class="disclosure-link">查看每次注册结果</summary><ol></ol></details>
         </div>
       </section>
@@ -50,7 +50,8 @@ const Z2ARegistration = (() => {
     const error = $('[data-error]', form), progress = $('progress', form);
     let state = null, known = false, pending = false, closed = false, polling = false;
     let timer = null, readController = null, readVersion = 0, errorSource = '';
-    let resultKey = '', imported = 0, taskId = '', accountsDirty = false;
+    let imported = 0, taskId = '', accountsDirty = false;
+    const details = $('.registration-results', form), list = $('ol', details);
     const lifetime = new AbortController();
 
     function refreshAccounts() {
@@ -66,7 +67,7 @@ const Z2ARegistration = (() => {
       current = null;
       refreshAccounts();
     }
-    const dialog = modal('注册账号', form, cleanup);
+    const dialog = modal('注册 Z.ai 账号', form, cleanup);
     current = { close: () => { delete form.dataset.submitting; dialog.close(); } };
     form.addEventListener('invalid', event => {
       const details = event.target.closest('details');
@@ -90,9 +91,13 @@ const Z2ARegistration = (() => {
     function paint(next) {
       state = next;
       known = true;
-      if (taskId !== state.id) { taskId = state.id; imported = 0; }
+      if (taskId !== state.id) {
+        taskId = state.id;
+        imported = 0;
+        list.replaceChildren();
+      }
       if (Number(state.imported) > imported) { imported = Number(state.imported); accountsDirty = true; }
-      const labels = { idle: '尚无注册任务', preparing: '正在准备注册环境', running: '正在注册', stopping: '正在停止，等待当前任务退出', done: '注册已完成', cancelled: '注册已停止', failed: '注册已结束，目标未全部完成' };
+      const labels = { idle: '尚无注册任务', preparing: '正在准备注册环境', running: '正在后台注册', stopping: '正在停止，等待当前任务退出', done: '注册已完成', cancelled: '注册已停止', failed: '注册已结束，目标未全部完成' };
       $('[data-status]', form).textContent = labels[state.status] || '任务状态待确认';
       const hasTask = Boolean(state.id);
       $('[data-progress]', form).hidden = !hasTask;
@@ -101,19 +106,22 @@ const Z2ARegistration = (() => {
         progress.max = Math.max(1, Number(state.target) || 1);
         progress.value = Math.min(progress.max, saved);
         $('[data-counts]', form).textContent = `目标 ${saved}/${state.target} · 新增 ${state.imported || 0} · 重复 ${state.skipped || 0} · 失败 ${state.failed || 0} · 已完成尝试 ${state.completed || 0}/${state.attempted || 0}`;
-        $('[data-reason]', form).textContent = state.status === 'preparing' ? '正在复用设置页的浏览器运行时；首次准备 Python 客户端可能需要几分钟，完成前不会创建邮箱。' : active(state) ? '已保存的账号会自动查询额度，无需手动导入。' : state.reason || '';
-        const results = Array.isArray(state.results) ? [...state.results].sort((a, b) => a.index - b.index) : [];
-        const key = JSON.stringify(results);
-        const details = $('.registration-results', form);
-        details.hidden = !results.length;
-        if (key !== resultKey) {
-          resultKey = key;
-          $('ol', details).innerHTML = results.map(result => `<li>
-            <div class="registration-result-heading"><strong>${esc(result.email || `第 ${result.index} 次尝试`)}</strong><span class="${result.exit_code === 0 ? 'ok-text' : 'error'}">${result.exit_code === 0 ? result.imported ? '已入库' : '重复账号，已跳过' : '未完成'}</span></div>
+        const reason = $('[data-reason]', form);
+        reason.textContent = state.reason || '';
+        reason.hidden = !state.reason || state.status === 'done';
+        // Older servers return the entire append-only list. Skip its rendered prefix.
+        const results = (state.results || []).slice(list.childElementCount - (state.results_offset || 0));
+        for (const result of results.sort((a, b) => a.index - b.index)) {
+          const row = h(`<li data-index="${esc(result.index)}">
+            <div class="registration-result-heading"><strong>${clippedText(result.email || `第 ${result.index} 次尝试`)}</strong><span class="${result.exit_code === 0 ? 'ok-text' : 'error'}">${result.exit_code === 0 ? result.imported ? '已入库' : '重复账号，已跳过' : '未完成'}</span></div>
             ${result.error ? `<p class="dialog-intro">${esc(result.error)}</p>` : ''}
             ${result.log_file ? `<button type="button" class="btn registration-log" data-log="${esc(result.log_file)}">${icon('copy', 12)}复制日志路径</button>` : ''}
-          </li>`).join('');
+          </li>`);
+          let before = null;
+          for (let item = list.lastElementChild; item && Number(item.dataset.index) > result.index; item = item.previousElementSibling) before = item;
+          list.insertBefore(row, before);
         }
+        details.hidden = !list.childElementCount;
       }
       syncControls();
       if (!active(state)) refreshAccounts();
@@ -129,7 +137,8 @@ const Z2ARegistration = (() => {
       readController = new AbortController();
       syncControls();
       try {
-        const next = await api(endpoint, { cache: 'no-store', timeout: 15000, signal: readController.signal });
+        const url = taskId ? endpoint + '?' + new URLSearchParams({ task: taskId, after: list.childElementCount }) : endpoint;
+        const next = await api(url, { cache: 'no-store', timeout: 15000, signal: readController.signal });
         if (closed || version !== readVersion) return;
         if (errorSource === 'status') showError('', '');
         paint(next);
@@ -202,12 +211,6 @@ const Z2ARegistration = (() => {
       form.elements.proxy_url.required = network === 'url';
       $('[data-proxy-provider]', form).hidden = network !== 'provider';
       form.elements.proxy_provider.disabled = network !== 'provider';
-      $('[data-network-hint]', form).textContent = {
-        direct: '使用运行服务的机器的网络出口。',
-        pool: '使用设置中已启用的出站代理与订阅节点。',
-        url: '邮箱、注册与授权流程使用同一个代理地址。',
-        provider: '从注册配置中读取所选代理服务商的凭据。',
-      }[network];
       syncSelect(form.elements.proxy_provider);
     }
     form.elements.network.addEventListener('change', syncNetwork);

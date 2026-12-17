@@ -34,10 +34,21 @@ var zcodePromptParagraphBreak = regexp.MustCompile(`\r?\n[ \t]*\r?\n(?:[ \t]*\r?
 
 var zcodePromptVisualizationPath = regexp.MustCompile(`(?m)^([ \t]*- Writable, durable visualization directory for this session: )"(?:[^"\\]|\\.)*"(\. Save inline fragments here, outside the project\. Other paths cannot be rendered\.)[ \t]*$`)
 
-func zcodePromptParagraphKey(text string) string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = zcodePromptVisualizationPath.ReplaceAllString(text, `${1}"<directory>"${2}`)
-	return shared.Hash(strings.Join(strings.Fields(text), " "))
+func normalizeZCodePrompt(text string) string {
+	if strings.Contains(text, "Writable, durable visualization directory") {
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+		text = zcodePromptVisualizationPath.ReplaceAllString(text, `${1}"<directory>"${2}`)
+	}
+	return strings.Join(strings.Fields(text), " ")
+}
+
+type zcodePromptPart struct {
+	raw, normalized, key string
+}
+
+func newZCodePromptPart(text string) zcodePromptPart {
+	normalized := normalizeZCodePrompt(text)
+	return zcodePromptPart{raw: text, normalized: normalized, key: shared.Hash(normalized)}
 }
 
 // Derive duplicate-removal rules from the current template and the desktop
@@ -55,7 +66,7 @@ var zcodeInjectedPromptDefaults = func() struct {
 	for _, text := range defaults {
 		for _, paragraph := range zcodePromptParagraphBreak.Split(text, -1) {
 			if strings.TrimSpace(paragraph) != "" {
-				rules.paragraphs[zcodePromptParagraphKey(paragraph)] = true
+				rules.paragraphs[normalizeZCodePrompt(paragraph)] = true
 			}
 		}
 		for _, line := range strings.Split(text, "\n") {
@@ -63,7 +74,7 @@ var zcodeInjectedPromptDefaults = func() struct {
 			if line == "" {
 				continue
 			}
-			key := zcodePromptParagraphKey(line)
+			key := normalizeZCodePrompt(line)
 			if strings.HasPrefix(line, "#") {
 				rules.headings[key] = true
 			} else {
@@ -78,16 +89,16 @@ type zcodePromptCleaner struct {
 	started, stopped bool
 }
 
-func isZCodePromptIdentity(text string) bool {
-	switch strings.TrimSuffix(strings.Join(strings.Fields(text), " "), ".") {
+func isZCodePromptIdentity(normalized string) bool {
+	switch strings.TrimSuffix(normalized, ".") {
 	case "You are ZCode, an interactive agent", "You are ZCode, an interactive coding agent":
 		return true
 	}
 	return false
 }
 
-func isZCodeIdentityParagraph(text string) bool {
-	text = strings.Join(strings.Fields(text), " ")
+func (p zcodePromptPart) isIdentityParagraph() bool {
+	text := p.normalized
 	if text == "" {
 		return false
 	}
@@ -99,30 +110,27 @@ func isZCodeIdentityParagraph(text string) bool {
 				end = at
 			}
 		}
-		if !isZCodeIdentityText(text[:end]) {
-			return false
+		if !isZCodePromptIdentity(text[:end]) {
+			key := p.key
+			if end != len(p.normalized) {
+				key = shared.Hash(text[:end])
+			}
+			switch key {
+			case "8202d4b44e0a8f12ff5798ff1d9ea6e435f6cc5426d1e87a5afef229b55af6c5", // Default agent identity.
+				"10591efdcea75a1645b7f19037b36c979849ad4ec27f11ce87a8393423597b44": // Default security paragraph.
+			default:
+				return false
+			}
 		}
 		text = strings.TrimSpace(text[end:])
 	}
 	return true
 }
 
-func isZCodeIdentityText(text string) bool {
-	if isZCodePromptIdentity(text) {
-		return true
-	}
-	switch zcodePromptParagraphKey(text) {
-	case "8202d4b44e0a8f12ff5798ff1d9ea6e435f6cc5426d1e87a5afef229b55af6c5", // Default agent identity.
-		"10591efdcea75a1645b7f19037b36c979849ad4ec27f11ce87a8393423597b44": // Default security paragraph.
-		return true
-	}
-	return false
-}
-
 // These are client-generated branding/model declarations, not user personas.
 // Match complete known text so custom identities and quoted examples survive.
-func isClaudeClientDeclaration(text string) bool {
-	switch strings.TrimSuffix(strings.Join(strings.Fields(text), " "), ".") {
+func (p zcodePromptPart) isClaudeClientDeclaration() bool {
+	switch strings.TrimSuffix(p.normalized, ".") {
 	case "You are Claude Code, Anthropic's official CLI for Claude",
 		"You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK",
 		"You are a Claude agent, built on Anthropic's Claude Agent SDK":
@@ -130,7 +138,7 @@ func isClaudeClientDeclaration(text string) bool {
 	}
 	// Complete Fable 5 default model paragraph captured from Claude Code 2.1.316.
 	// It describes a different model from the one selected by this gateway.
-	return zcodePromptParagraphKey(text) == "7e9a82786262846a47b1a011be4d5ac6cbc11d79328a6acea94ad6075c3a2eea"
+	return p.key == "7e9a82786262846a47b1a011be4d5ac6cbc11d79328a6acea94ad6075c3a2eea"
 }
 
 func zcodePromptFence(fence, line string) string {
@@ -156,30 +164,41 @@ func zcodePromptFence(fence, line string) string {
 
 // A client may extend a default section, for example with an additional command
 // bullet. Remove matching default lines while retaining the extension verbatim.
-func stripZCodeDefaultLines(text string, fence *string) (string, bool) {
+func stripZCodeDefaultLines(text string, fence *string, part zcodePromptPart) (string, bool) {
 	var out strings.Builder
-	changed := false
-	for _, line := range strings.SplitAfter(text, "\n") {
+	start, offset := 0, 0
+	for line := range strings.SplitAfterSeq(text, "\n") {
 		nextFence := zcodePromptFence(*fence, line)
-		if *fence == "" && nextFence == "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") &&
-			(zcodeInjectedPromptDefaults.lines[zcodePromptParagraphKey(line)] || isClaudeClientDeclaration(line)) {
-			changed = true
-		} else {
-			out.WriteString(line)
+		if *fence == "" && nextFence == "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
+			if line != part.raw {
+				part = newZCodePromptPart(line)
+			}
+			if zcodeInjectedPromptDefaults.lines[part.normalized] || part.isClaudeClientDeclaration() {
+				out.WriteString(text[start:offset])
+				start = offset + len(line)
+			}
 		}
 		*fence = nextFence
+		offset += len(line)
 	}
-	return out.String(), changed
+	if start == 0 {
+		return text, false
+	}
+	out.WriteString(text[start:])
+	return out.String(), true
 }
 
 func normalizeZCodeHeadings(text string) string {
+	if !strings.Contains(text, "#") {
+		return text
+	}
 	lines := strings.SplitAfter(text, "\n")
 	var out strings.Builder
 	fence := ""
 	for i, line := range lines {
 		nextFence := zcodePromptFence(fence, line)
 		if fence == "" && nextFence == "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") &&
-			zcodeInjectedPromptDefaults.headings[zcodePromptParagraphKey(line)] {
+			strings.HasPrefix(strings.TrimSpace(line), "#") && zcodeInjectedPromptDefaults.headings[normalizeZCodePrompt(line)] {
 			next := i + 1
 			for next < len(lines) && strings.TrimSpace(lines[next]) == "" {
 				next++
@@ -200,7 +219,8 @@ func normalizeZCodeHeadings(text string) string {
 
 // Remove only known copies of the injected defaults, even after custom content.
 // Unknown text and fenced examples are not duplicate-removal candidates.
-func stripZCodeDefaultParagraphs(text string) string {
+func (c *zcodePromptCleaner) text(text string) string {
+	text, part := c.prefix(text)
 	var out strings.Builder
 	fence := ""
 	remaining, changed := text, false
@@ -210,17 +230,21 @@ func stripZCodeDefaultParagraphs(text string) string {
 			end, next = boundary[0], boundary[1]
 		}
 		paragraph := remaining[:end]
-		if fence == "" && !strings.HasPrefix(paragraph, "    ") && !strings.HasPrefix(paragraph, "\t") &&
-			(isZCodeIdentityParagraph(paragraph) || isClaudeClientDeclaration(paragraph) ||
-				zcodeInjectedPromptDefaults.paragraphs[zcodePromptParagraphKey(paragraph)]) {
-			changed = true
-		} else {
-			cleaned, removed := stripZCodeDefaultLines(paragraph, &fence)
-			changed = changed || removed
-			if !removed || strings.TrimSpace(cleaned) != "" {
-				out.WriteString(cleaned)
-				out.WriteString(remaining[end:next])
+		if fence == "" && !strings.HasPrefix(paragraph, "    ") && !strings.HasPrefix(paragraph, "\t") {
+			if paragraph != part.raw {
+				part = newZCodePromptPart(paragraph)
 			}
+			if zcodeInjectedPromptDefaults.paragraphs[part.normalized] || part.isClaudeClientDeclaration() || part.isIdentityParagraph() {
+				changed = true
+				remaining = remaining[next:]
+				continue
+			}
+		}
+		cleaned, removed := stripZCodeDefaultLines(paragraph, &fence, part)
+		changed = changed || removed
+		if !removed || strings.TrimSpace(cleaned) != "" {
+			out.WriteString(cleaned)
+			out.WriteString(remaining[end:next])
 		}
 		remaining = remaining[next:]
 	}
@@ -234,42 +258,34 @@ func stripZCodeDefaultParagraphs(text string) string {
 	return cleaned
 }
 
-func (c *zcodePromptCleaner) text(text string) string {
-	return stripZCodeDefaultParagraphs(c.prefix(text))
-}
-
-func (c *zcodePromptCleaner) prefix(text string) string {
+// The first unrecognized paragraph is also checked against the current template.
+func (c *zcodePromptCleaner) prefix(text string) (string, zcodePromptPart) {
 	if c.stopped {
-		return text
+		return text, zcodePromptPart{}
 	}
 	remaining := text
 	for {
 		paragraph := strings.TrimLeft(remaining, " \t\r\n")
 		if paragraph == "" {
 			if c.started {
-				return ""
+				return "", zcodePromptPart{}
 			}
-			return text
+			return text, zcodePromptPart{}
 		}
 		boundary := zcodePromptParagraphBreak.FindStringIndex(paragraph)
 		part := paragraph
 		if boundary != nil {
 			part = paragraph[:boundary[0]]
 		}
-		identity := isZCodePromptIdentity(part)
-		if !c.started {
-			if !identity {
-				c.stopped = true
-				return text
-			}
-			c.started = true
-		}
-		if _, known := zcodeClientPromptParagraphs[zcodePromptParagraphKey(part)]; !known && !identity {
+		candidate := newZCodePromptPart(part)
+		_, known := zcodeClientPromptParagraphs[candidate.key]
+		if !isZCodePromptIdentity(candidate.normalized) && !(c.started && known) {
 			c.stopped = true
-			return remaining
+			return remaining, candidate
 		}
+		c.started = true
 		if boundary == nil {
-			return ""
+			return "", zcodePromptPart{}
 		}
 		remaining = paragraph[boundary[1]:]
 	}

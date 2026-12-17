@@ -11,7 +11,6 @@ import (
 
 	captchasdk "zcode2api/internal/captcha"
 	wire "zcode2api/internal/protocol"
-	routing "zcode2api/internal/proxy"
 	"zcode2api/internal/shared"
 )
 
@@ -76,113 +75,112 @@ func GitHubUpdateMirror(value any) (string, error) {
 	return "", fmt.Errorf("GitHub 镜像基址须为 HTTPS URL，可留空，基址中请勿填写凭据、查询参数或片段")
 }
 
-func ValidateSettings(b shared.M) error {
-	if value, present := b["zcode_app_version"]; present && !ValidZCodeAppVersion(value) {
-		return fmt.Errorf("ZCode 上游版本须为三段数字，例如 4.2.0")
+func validateHTTPField(key string, value any) error {
+	switch key {
+	case "captcha":
+		return captchasdk.ValidateCaptchaOptions(value)
+	case "first_token_timeout_ms", "idle_timeout_ms", "total_timeout_ms":
+		minimum := float64(1)
+		if key == "total_timeout_ms" {
+			minimum = 0
+		}
+		if !settingNumber(value, minimum, float64(maxMilliseconds)) {
+			return fmt.Errorf("%s 超时设置无效", key)
+		}
 	}
-	if value, present := b["github_update_mirror"]; present {
-		if _, err := GitHubUpdateMirror(value); err != nil {
+	return nil
+}
+
+// Proxy validation needs the merged route. MergeSettingsUpdate handles it once.
+func ValidateSettings(changes shared.M) error {
+	for key, value := range changes {
+		if err := validateSetting(key, value); err != nil {
 			return err
 		}
 	}
-	if value, present := b["usage_log_retention_days"]; present && !ValidUsageLogRetentionDays(value) {
-		return fmt.Errorf("调用记录保留天数须为 1 到 %d 之间的整数", MaxUsageLogRetentionDays)
-	}
-	if value, present := b["zcode_template_mode"]; present {
-		mode, ok := value.(string)
-		if !ok || (mode != wire.TemplateMain && mode != wire.TemplateSubagent) {
+	return nil
+}
+
+func validateSetting(key string, value any) error {
+	switch key {
+	case "zcode_app_version":
+		if !ValidZCodeAppVersion(value) {
+			return fmt.Errorf("ZCode 上游版本须为三段数字，例如 4.2.0")
+		}
+	case "github_update_mirror":
+		_, err := GitHubUpdateMirror(value)
+		return err
+	case "usage_log_retention_days":
+		if !ValidUsageLogRetentionDays(value) {
+			return fmt.Errorf("调用记录保留天数须为 1 到 %d 之间的整数", MaxUsageLogRetentionDays)
+		}
+	case "zcode_template_mode":
+		if value != wire.TemplateMain && value != wire.TemplateSubagent {
 			return fmt.Errorf("模板模式仅支持 main 或 subagent")
 		}
-	}
-	for _, key := range []string{
-		"zcode_subagent_insert_enabled", "zcode_subagent_harness_enabled", "zcode_subagent_files_enabled", "zcode_subagent_comments_enabled",
-		"zcode_subagent_finishing_work_enabled", "zcode_subagent_memory_notes_enabled",
-	} {
-		if value, present := b[key]; present {
-			if _, ok := value.(bool); !ok {
-				return fmt.Errorf("%s 必须为布尔值", key)
-			}
+	case "daily_claim_enabled", "zcode_subagent_insert_enabled", "zcode_subagent_harness_enabled",
+		"zcode_subagent_files_enabled", "zcode_subagent_comments_enabled", "zcode_subagent_finishing_work_enabled", "zcode_subagent_memory_notes_enabled":
+		if _, ok := value.(bool); !ok {
+			return fmt.Errorf("%s 必须为布尔值", key)
 		}
-	}
-	if value, present := b["zcode_subagent_template"]; present {
+	case "zcode_subagent_template":
 		custom, ok := value.(string)
 		if !ok || len(custom) > wire.MaxCustomTemplateBytes {
 			return fmt.Errorf("自定义模板必须为不超过 256 KiB 的文本")
 		}
-	}
-	if value, present := b["outbound_proxy"]; present {
-		if err := routing.ValidateOutboundProxyFields(value); err != nil {
-			return err
+	case "inference_driver":
+		// Older settings clients still submit this fixed field.
+		if shared.Str(value) != InferenceDriver {
+			return fmt.Errorf("网关仅支持 HTTP 直连")
 		}
-	}
-	// Older settings clients may still include this fixed field when saving.
-	if v, ok := b["inference_driver"]; ok && shared.Str(v) != InferenceDriver {
-		return fmt.Errorf("网关仅支持 HTTP 直连")
-	}
-	if v, ok := b["http"]; ok {
-		h, ok := v.(map[string]any)
+	case "poll_interval_sec":
+		if !settingNumber(value, 1, float64(maxSeconds)) {
+			return fmt.Errorf("poll_interval_sec 必须大于等于 1")
+		}
+	case "poll_jitter_sec":
+		if !settingNumber(value, 0, float64(maxSeconds)) {
+			return fmt.Errorf("poll_jitter_sec 必须是非负秒数")
+		}
+	case "poll_concurrency":
+		if !shared.IntegerInRange(value, 1, AccountOperationConcurrency) {
+			return fmt.Errorf("poll_concurrency 必须是 1 到 %d 的整数", AccountOperationConcurrency)
+		}
+	case "daily_claim_time":
+		if !validDailyClaimTime(shared.Str(value)) {
+			return fmt.Errorf("daily_claim_time 须为 00:00–23:59 的 HH:MM 时间")
+		}
+	case "conversation_affinity_minutes":
+		if !settingNumber(value, 0, 10080) {
+			return fmt.Errorf("conversation_affinity_minutes 须为 0 到 10080 的分钟数")
+		}
+	case "default_reasoning_level":
+		if !ValidLevel(shared.Str(value)) {
+			return fmt.Errorf("思考档位须为 low/high/max")
+		}
+	case "http", "retry", "aliases":
+		fields, ok := value.(shared.M)
 		if !ok {
-			return fmt.Errorf("http 必须为配置对象")
+			return fmt.Errorf("%s 必须为配置对象", key)
 		}
-		for _, k := range []string{"first_token_timeout_ms", "idle_timeout_ms", "total_timeout_ms"} {
-			if v, ok := h[k]; ok {
-				minimum := float64(1)
-				if k == "total_timeout_ms" {
-					minimum = 0
+		for name, v := range fields {
+			switch key {
+			case "http":
+				if err := validateHTTPField(name, v); err != nil {
+					return err
 				}
-				if !settingNumber(v, minimum, float64(maxMilliseconds)) {
-					return fmt.Errorf("%s 超时设置无效", k)
+			case "retry":
+				if !validRetryField(name, v) {
+					return fmt.Errorf("retry.%s 设置无效", name)
+				}
+			case "aliases":
+				id := wire.CanonicalModel(shared.Str(v))
+				if id == "" {
+					return fmt.Errorf("别名 %q 的目标模型不受支持", name)
+				}
+				if model := wire.CanonicalModel(name); model != "" && model != id {
+					return fmt.Errorf("%s 只能映射到同名上游模型", name)
 				}
 			}
-		}
-		if v, ok := h["captcha"]; ok {
-			if err := captchasdk.ValidateCaptchaOptions(v); err != nil {
-				return err
-			}
-		}
-	}
-	if v, ok := b["poll_interval_sec"]; ok && !settingNumber(v, 1, float64(maxSeconds)) {
-		return fmt.Errorf("poll_interval_sec 必须大于等于 1")
-	}
-	if v, ok := b["poll_jitter_sec"]; ok && !settingNumber(v, 0, float64(maxSeconds)) {
-		return fmt.Errorf("poll_jitter_sec 必须是非负秒数")
-	}
-	if v, ok := b["poll_concurrency"]; ok && !shared.IntegerInRange(v, 1, AccountOperationConcurrency) {
-		return fmt.Errorf("poll_concurrency 必须是 1 到 %d 的整数", AccountOperationConcurrency)
-	}
-	if enabled, present := b["daily_claim_enabled"]; present {
-		if _, ok := enabled.(bool); !ok {
-			return fmt.Errorf("daily_claim_enabled 必须为布尔值")
-		}
-	}
-	if v, present := b["daily_claim_time"]; present && !validDailyClaimTime(shared.Str(v)) {
-		return fmt.Errorf("daily_claim_time 须为 00:00–23:59 的 HH:MM 时间")
-	}
-	if v, present := b["conversation_affinity_minutes"]; present && !settingNumber(v, 0, 10080) {
-		return fmt.Errorf("conversation_affinity_minutes 须为 0 到 10080 的分钟数")
-	}
-	if v, ok := b["default_reasoning_level"]; ok && !ValidLevel(shared.Str(v)) {
-		return fmt.Errorf("思考档位须为 low/high/max")
-	}
-	for _, k := range []string{"aliases", "retry"} {
-		if v, ok := b[k]; ok {
-			if _, ok := v.(map[string]any); !ok {
-				return fmt.Errorf("%s 必须为配置对象", k)
-			}
-		}
-	}
-	for key, value := range shared.Obj(b["retry"]) {
-		if !validRetryField(key, value) {
-			return fmt.Errorf("retry.%s 设置无效", key)
-		}
-	}
-	for name, value := range shared.Obj(b["aliases"]) {
-		id := wire.CanonicalModel(shared.Str(value))
-		if id == "" {
-			return fmt.Errorf("别名 %q 的目标模型不受支持", name)
-		}
-		if model := wire.CanonicalModel(name); model != "" && model != id {
-			return fmt.Errorf("%s 只能映射到同名上游模型", name)
 		}
 	}
 	return nil

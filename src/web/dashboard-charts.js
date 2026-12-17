@@ -5,8 +5,21 @@ const tokenCacheMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const tokenCacheSeriesColors = { model: new Map(), key: new Map() };
 let tokenCacheChartID = 0;
 window.addEventListener('resize', () => {
-  document.querySelectorAll('.combo-chart-card').forEach(root => tokenCacheCharts.get(root)?.());
+  document.querySelectorAll('.combo-chart-card').forEach(root => tokenCacheCharts.get(root)?.draw());
 });
+
+// Ignore the moving request timestamp, but refresh when the displayed buckets,
+// their contents or a series label change.
+function tokenCacheChartMatches(root, stats) {
+  const chart = tokenCacheCharts.get(root);
+  if (!chart || !stats) return false;
+  const { rows, offset } = UI.usageTimeline(stats);
+  const sameRows = (previous, next, fields) => previous.length === next.length &&
+    previous.every((row, i) => fields.every(field => row[field] === next[i][field]));
+  return offset === chart.offset &&
+    sameRows(chart.rows, rows, ['bucket', 'partial', 'reqs', 'input', 'output', 'cached', 'tokens']) &&
+    sameRows(chart.breakdown, stats.breakdown || [], ['bucket', 'model', 'key_id', 'key_name', 'tokens']);
+}
 
 function tokenCacheCurve(points) {
   let previous = null;
@@ -51,7 +64,14 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
     return series[mode].filter(item => bucket?.get(item.key) > 0).map(item => ({ ...item, tokens: bucket.get(item.key) }));
   };
   const swatch = item => `<i class="combo-series-key" style="--combo-series-color:${item.color}" aria-hidden="true"></i>`;
-  const total = rows.reduce((sum, row) => ({ input: sum.input + row.input, cached: sum.cached + row.cached, tokens: sum.tokens + row.tokens }), { input: 0, cached: 0, tokens: 0 });
+  const total = { input: 0, cached: 0, tokens: 0 };
+  let lastUsed = -1;
+  rows.forEach((row, index) => {
+    total.input += row.input;
+    total.cached += row.cached;
+    total.tokens += row.tokens;
+    if (row.reqs > 0 || row.tokens > 0) lastUsed = index;
+  });
   total.rate = total.input > 0 ? total.cached / total.input * 100 : null;
   const hours = Number(stats.hours) || 24, daily = stats.time_unit === 'day';
   const range = hours === 168 ? '近 7 天' : hours === 720 ? '近 30 天' : '近 24 小时';
@@ -171,7 +191,6 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
     const x = index => left + step * (index + .5);
     const y = rate => bottom - Math.max(0, Math.min(100, rate)) / 100 * (bottom - top);
     const points = rows.map((row, index) => row.rate === null ? null : { x: x(index), y: y(row.rate) });
-    const lastUsed = rows.findLastIndex(row => row.reqs > 0 || row.tokens > 0);
     const tab = selected >= 0 ? selected : Math.max(0, lastUsed < 0 ? rows.length - 1 : lastUsed);
     const labelEvery = Math.max(1, Math.ceil(rows.length / Math.max(2, Math.floor((right - left) / (daily ? 60 : 54)))));
     const grid = Array.from({ length: 5 }, (_, index) => {
@@ -192,7 +211,7 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
         const clip = `${id}-bar-${index}`;
         return `<g class="combo-column" data-combo-column="${index}">${row.tokens ? `<defs><clipPath id="${clip}"><rect x="${x(index) - barWidth / 2}" y="${bottom - barHeight}" width="${barWidth}" height="${barHeight}" rx="${Math.min(4, barHeight / 2)}"/></clipPath></defs><g class="combo-bar" clip-path="url(#${clip})">${segments || `<rect x="${x(index) - barWidth / 2}" y="${bottom - barHeight}" width="${barWidth}" height="${barHeight}"/>`}</g>` : ''}</g>${showLabel ? `<text class="combo-axis" x="${x(index)}" y="${bottom + 24}" text-anchor="middle">${daily ? row.bucket.slice(5).replace('-', '/') : row.bucket.slice(11, 16)}</text>` : ''}`;
       }).join('')}<path class="combo-line" d="${tokenCacheCurve(points)}"/>${points.filter(Boolean).map(point => `<circle class="combo-line-dot" cx="${point.x}" cy="${point.y}" r="2"/>`).join('')}</g>
-      ${rows.map((row, index) => `<g class="combo-hit" data-combo-index="${index}" role="button" tabindex="${index === tab ? '0' : '-1'}" aria-label="${esc(caption(row))}，${fmtInt(row.tokens)} Token，缓存命中率${row.rate === null ? '无输入数据' : rateText(row.rate)}"><rect class="combo-hit-area" x="${left + step * index}" y="${top}" width="${step}" height="${bottom - top}"/><line class="combo-cursor" x1="${x(index)}" x2="${x(index)}" y1="${top}" y2="${bottom}"/>${row.rate !== null ? `<circle class="combo-point-pulse" cx="${x(index)}" cy="${y(row.rate)}" r="7"/><circle class="combo-active-dot" cx="${x(index)}" cy="${y(row.rate)}" r="4"/>` : ''}</g>`).join('')}</svg>${rows.some(row => row.reqs || row.tokens) ? '' : '<div class="combo-chart-empty">暂无调用数据</div>'}`;
+      ${rows.map((row, index) => `<g class="combo-hit" data-combo-index="${index}" role="button" tabindex="${index === tab ? '0' : '-1'}" aria-label="${esc(caption(row))}，${fmtInt(row.tokens)} Token，缓存命中率${row.rate === null ? '无输入数据' : rateText(row.rate)}"><rect class="combo-hit-area" x="${left + step * index}" y="${top}" width="${step}" height="${bottom - top}"/><line class="combo-cursor" x1="${x(index)}" x2="${x(index)}" y1="${top}" y2="${bottom}"/>${row.rate !== null ? `<circle class="combo-point-pulse" cx="${x(index)}" cy="${y(row.rate)}" r="7"/><circle class="combo-active-dot" cx="${x(index)}" cy="${y(row.rate)}" r="4"/>` : ''}</g>`).join('')}</svg>${lastUsed >= 0 ? '' : '<div class="combo-chart-empty">暂无调用数据</div>'}`;
     hits = [...plot.querySelectorAll('.combo-hit')];
     columns = [...plot.querySelectorAll('.combo-column')];
     highlightSeries(selectedSeries);
@@ -247,6 +266,6 @@ function renderTokenCacheChart(root, stats = {}, { rangeId = '' } = {}) {
     renderLegend();
     draw(true);
   });
-  tokenCacheCharts.set(root, draw);
+  tokenCacheCharts.set(root, { draw, rows, offset, breakdown: stats.breakdown || [] });
   draw();
 }

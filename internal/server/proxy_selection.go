@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,68 +27,61 @@ func claimBatchAccountProxyContext(ctx context.Context, index int) context.Conte
 }
 
 type outboundProxyManager struct {
-	mu            sync.Mutex
-	generation    uint64
-	selected      string
-	claimCursor   int
-	endpoints     []routing.ProxyEndpoint
-	key           string
-	current       *managedProxyRuntime
-	runtimes      map[*managedProxyRuntime]bool
-	closing       bool
-	retryAt       map[string]time.Time
-	blocked       map[string]time.Time
-	probeCancel   context.CancelFunc
-	persistQueued bool
+	mu          sync.Mutex
+	generation  uint64
+	selected    string
+	claimCursor int
+	endpoints   []routing.ProxyEndpoint
+	options     shared.M // Immutable for the lifetime of this generation.
+	configErr   error
+	refreshing  chan struct{}
+	current     *managedProxyRuntime
+	runtimes    map[*managedProxyRuntime]bool
+	closing     bool
+	retryAt     map[string]time.Time
+	blocked     map[string]time.Time
+	probeCancel context.CancelFunc
 }
 
-// Call with mu held; the zero-value manager and configuration resets are valid.
-func (manager *outboundProxyManager) initStateLocked() {
-	if manager.retryAt == nil {
-		manager.retryAt = map[string]time.Time{}
-	}
-	if manager.blocked == nil {
-		manager.blocked = map[string]time.Time{}
-	}
-}
-
-func (manager *outboundProxyManager) configureLocked(options shared.M, endpoints []routing.ProxyEndpoint) {
-	manager.initStateLocked()
-	key := shared.JSONHash(options)
-	if key != manager.key {
-		manager.key, manager.selected = key, ""
-		manager.generation++
-		manager.claimCursor = 0
+func (a *App) setProxyEndpointsLocked(endpoints []routing.ProxyEndpoint, initial bool) {
+	manager := &a.proxies
+	manager.endpoints = endpoints
+	if preferred := shared.Str(manager.options["preferred_node"]); initial && preferred != "" {
 		for _, endpoint := range endpoints {
-			if endpoint.SelectionID() == shared.Str(options["preferred_node"]) {
+			if endpoint.SelectionID() == preferred {
 				manager.selected = endpoint.Identity()
 				break
 			}
 		}
 	}
-	manager.endpoints = append([]routing.ProxyEndpoint(nil), endpoints...)
-	manager.pruneStateLocked(time.Now())
+	// Membership changes only when a new configuration or subscription is installed.
+	present := make(map[string]bool, len(endpoints))
+	for i, endpoint := range endpoints {
+		identity := endpoint.Identity()
+		endpoints[i].ExitHash = shared.Hash("pool|" + identity)
+		present[identity] = true
+	}
+	for _, deadlines := range []map[string]time.Time{manager.retryAt, manager.blocked} {
+		for identity := range deadlines {
+			if !present[identity] {
+				delete(deadlines, identity)
+				a.persistProxyStateLocked(identity)
+			}
+		}
+	}
 }
 
 func (manager *outboundProxyManager) pruneStateLocked(now time.Time) {
-	manager.initStateLocked()
-	present := map[string]bool{}
-	for _, endpoint := range manager.endpoints {
-		present[endpoint.Identity()] = true
-	}
-	for identity, until := range manager.retryAt {
-		if !present[identity] || !now.Before(until) {
-			delete(manager.retryAt, identity)
-		}
-	}
-	for identity, until := range manager.blocked {
-		if !present[identity] || !now.Before(until) {
-			delete(manager.blocked, identity)
+	for _, deadlines := range []map[string]time.Time{manager.retryAt, manager.blocked} {
+		for identity, until := range deadlines {
+			if !now.Before(until) {
+				delete(deadlines, identity)
+			}
 		}
 	}
 }
 
-// Pin scene lookup, SDK verification and inference to the same exit.
+// Keep the selected exit for the lifetime of the upstream request.
 func (a *App) pinOutboundProxy(parent context.Context, account shared.M) (context.Context, func(), error) {
 	return a.pinOutboundProxyMode(parent, account, false)
 }
@@ -110,37 +104,47 @@ func (a *App) pinOutboundProxyMode(parent context.Context, account shared.M, rot
 		}
 		return routing.PinnedProxyContext(ctx, address), cleanup, nil
 	}
-	raw := a.configValue("outbound_proxy")
-	if err := routing.ValidateOutboundProxy(raw); err != nil {
+	manager := &a.proxies
+	manager.mu.Lock()
+	if err := manager.configErr; err != nil {
+		manager.mu.Unlock()
 		cleanup()
 		return parent, func() {}, routing.ProxyFailure("proxy_config_invalid", err.Error())
 	}
-	options := shared.Merge(routing.ProxyDefaults(), shared.Obj(raw))
+	options, generation := manager.options, manager.generation
 	if !shared.Truth(options["enabled"]) {
+		manager.mu.Unlock()
 		return routing.PinnedProxyContext(ctx, ""), cleanup, nil
 	}
-	var endpoints []routing.ProxyEndpoint
 	var runtime *managedProxyRuntime
-	var err error
 	if options["source"] == "subscription" {
-		runtime, err = a.acquireManagedProxy(ctx, options)
+		manager.mu.Unlock()
+		var err error
+		runtime, err = a.acquireManagedProxy(ctx, generation)
 		if err != nil {
 			cleanup()
 			return parent, func() {}, err
 		}
-		endpoints = runtime.endpoints
-	} else {
-		endpoints = routing.ManualProxyEndpoints(shared.Arr(options["urls"]))
+		manager.mu.Lock()
+		if manager.current != runtime {
+			manager.mu.Unlock()
+			a.releaseManagedProxy(runtime)
+			cleanup()
+			return parent, func() {}, routing.ProxyFailure("proxy_canceled", "代理配置已变更")
+		}
 	}
+	endpoints := manager.endpoints
+	manager.pruneStateLocked(time.Now())
 	var index int
-	var generation uint64
 	if group, batch := ctx.Value(claimBatchProxyKey{}).(int); batch && options["source"] == "subscription" {
-		index, generation = a.proxies.selectBatchEndpoint(options, endpoints, group)
+		index = manager.selectBatchEndpointLocked(group)
 	} else if rotatePerClaim && options["source"] == "manual" {
-		index, generation = a.proxies.selectRotatingEndpoint(options, endpoints)
+		index = manager.selectRotatingEndpointLocked()
 	} else {
-		index, generation = a.proxies.selectEndpoint(options, endpoints)
+		index = manager.selectAvailableEndpointLocked()
 	}
+	blocked := len(manager.blocked) > 0 && len(manager.retryAt) == 0
+	manager.mu.Unlock()
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -152,34 +156,23 @@ func (a *App) pinOutboundProxyMode(parent context.Context, account shared.M, rot
 	}
 	if index < 0 {
 		release()
-		a.proxies.mu.Lock()
-		blocked := len(a.proxies.blocked) > 0 && len(a.proxies.retryAt) == 0
-		a.proxies.mu.Unlock()
 		if blocked {
 			return parent, func() {}, routing.ProxyFailure("proxy_upstream_blocked", "代理连接可达，但出口暂受上游拦截、风控或限流限制")
 		}
 		return parent, func() {}, routing.ProxyFailure("proxy_pool_exhausted", "无可用代理节点，请检查代理配置")
 	}
-	ctx = context.WithValue(ctx, routing.ProxySelectionKey{}, routing.ProxySelection{Generation: generation, Identity: endpoints[index].Identity()})
-	return routing.PinnedProxyContext(ctx, endpoints[index].URL), release, nil
-}
-
-func (manager *outboundProxyManager) selectEndpoint(options shared.M, endpoints []routing.ProxyEndpoint) (int, uint64) {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	manager.configureLocked(options, endpoints)
-	return manager.selectAvailableEndpointLocked(time.Now()), manager.generation
+	endpoint := endpoints[index]
+	ctx = context.WithValue(ctx, routing.ProxySelectionKey{}, routing.ProxySelection{Generation: generation, Identity: endpoint.Identity(), ExitHash: endpoint.ExitHash})
+	return routing.PinnedProxyContext(ctx, endpoint.URL), release, nil
 }
 
 // Groups of three accounts use successive healthy subscription nodes. Selection
 // stays local to this batch and does not move the shared sticky exit.
-func (manager *outboundProxyManager) selectBatchEndpoint(options shared.M, endpoints []routing.ProxyEndpoint, group int) (int, uint64) {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	manager.configureLocked(options, endpoints)
+func (manager *outboundProxyManager) selectBatchEndpointLocked(group int) int {
+	endpoints := manager.endpoints
 	start := 0
 	for index, endpoint := range endpoints {
-		if endpoint.SelectionID() == shared.Str(options["preferred_node"]) {
+		if endpoint.SelectionID() == shared.Str(manager.options["preferred_node"]) {
 			start = index
 			break
 		}
@@ -193,14 +186,12 @@ func (manager *outboundProxyManager) selectBatchEndpoint(options shared.M, endpo
 		}
 	}
 	if len(available) == 0 {
-		return -1, manager.generation
+		return -1
 	}
-	return available[group%len(available)], manager.generation
+	return available[group%len(available)]
 }
 
-// Call with mu held. Expired cooldowns are eligible on selection and failover.
-func (manager *outboundProxyManager) selectAvailableEndpointLocked(now time.Time) int {
-	manager.pruneStateLocked(now)
+func (manager *outboundProxyManager) selectAvailableEndpointLocked() int {
 	start := 0
 	for index, endpoint := range manager.endpoints {
 		if endpoint.Identity() == manager.selected {
@@ -246,12 +237,10 @@ func (a *App) prepareProxyFailover(ctx context.Context, failure *fault.Failure) 
 }
 
 // Claim selection advances its own cursor without moving inference's sticky exit.
-func (manager *outboundProxyManager) selectRotatingEndpoint(options shared.M, endpoints []routing.ProxyEndpoint) (int, uint64) {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	manager.configureLocked(options, endpoints)
+func (manager *outboundProxyManager) selectRotatingEndpointLocked() int {
+	endpoints := manager.endpoints
 	if len(endpoints) == 0 {
-		return -1, manager.generation
+		return -1
 	}
 	manager.claimCursor %= len(endpoints)
 	for offset := 0; offset < len(endpoints); offset++ {
@@ -259,10 +248,10 @@ func (manager *outboundProxyManager) selectRotatingEndpoint(options shared.M, en
 		identity := endpoints[index].Identity()
 		if manager.retryAt[identity].IsZero() && manager.blocked[identity].IsZero() {
 			manager.claimCursor = (index + 1) % len(endpoints)
-			return index, manager.generation
+			return index
 		}
 	}
-	return -1, manager.generation
+	return -1
 }
 
 // Only current pooled routes may retire nodes; canceled and override routes cannot.
@@ -272,12 +261,21 @@ func (a *App) markProxyRoute(ctx context.Context, blocked bool, failure *fault.F
 		return false
 	}
 	a.proxies.mu.Lock()
-	a.proxies.initStateLocked()
 	if a.proxies.closing || ctx.Err() != nil || selection.Generation != a.proxies.generation {
 		a.proxies.mu.Unlock()
 		return false
 	}
 	now := time.Now()
+	// A subscription refresh can retire a node without changing settings.
+	// A late failure should not put that removed identity back into storage.
+	if a.proxies.options["source"] == "subscription" && !slices.ContainsFunc(a.proxies.endpoints, func(e routing.ProxyEndpoint) bool {
+		return e.Identity() == selection.Identity
+	}) {
+		a.proxies.pruneStateLocked(now)
+		available := a.proxies.selectAvailableEndpointLocked() >= 0
+		a.proxies.mu.Unlock()
+		return available
+	}
 	retryAfter := failure.RetryAfter
 	reason := fault.ConciseFailureMessage(failure)
 	if blocked {
@@ -287,9 +285,10 @@ func (a *App) markProxyRoute(ctx context.Context, blocked bool, failure *fault.F
 	} else {
 		a.proxies.retryAt[selection.Identity] = routing.ProxyCooldownUntil(a.proxies.retryAt[selection.Identity], now, 30*time.Second, localCooldownLimit, retryAfter)
 	}
-	a.persistProxyStateLocked()
+	a.persistProxyStateLocked(selection.Identity)
 	previous := a.proxies.selected
-	index := a.proxies.selectAvailableEndpointLocked(now)
+	a.proxies.pruneStateLocked(now)
+	index := a.proxies.selectAvailableEndpointLocked()
 	var previousName, nextName string
 	if index >= 0 && previous != a.proxies.selected {
 		nextName = a.proxies.endpoints[index].Name
@@ -307,66 +306,35 @@ func (a *App) markProxyRoute(ctx context.Context, blocked bool, failure *fault.F
 	return index >= 0
 }
 
-// Persist cooldowns across restarts. Hold proxies.mu; App.Close joins these serialized writes.
-func (a *App) persistProxyStateLocked() {
-	if a.proxies.persistQueued {
-		return
-	}
-	a.proxies.persistQueued = true
-	a.background(func() {
-		a.proxies.mu.Lock()
-		defer a.proxies.mu.Unlock()
-		a.proxies.persistQueued = false
-		if err := a.writeProxyStateLocked(); err != nil {
-			a.log.Printf("proxy state persistence: %v", err)
-		}
-	})
-}
-
-func (a *App) writeProxyStateLocked() error {
-	tx, err := a.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec("DELETE FROM proxy_state"); err != nil {
-		return err
-	}
+// Snapshot just the changed route under proxies.mu. Expired timestamps are
+// ignored on restore, so normal selection never needs a database write.
+func (a *App) persistProxyStateLocked(identity string) {
 	now := time.Now()
-	identities := map[string]bool{}
-	for identity := range a.proxies.blocked {
-		identities[identity] = true
+	var blocked, retry int64
+	if until := a.proxies.blocked[identity]; until.After(now) {
+		blocked = until.UnixMilli()
 	}
-	for identity := range a.proxies.retryAt {
-		identities[identity] = true
+	if until := a.proxies.retryAt[identity]; until.After(now) {
+		retry = until.UnixMilli()
 	}
-	for identity := range identities {
-		var blocked, retry int64
-		if until := a.proxies.blocked[identity]; until.After(now) {
-			blocked = until.UnixMilli()
-		}
-		if until := a.proxies.retryAt[identity]; until.After(now) {
-			retry = until.UnixMilli()
-		}
-		if blocked == 0 && retry == 0 {
-			continue
-		}
-		if _, err = tx.Exec("INSERT INTO proxy_state(identity,blocked_until,retry_at) VALUES(?,?,?)", identity, blocked, retry); err != nil {
-			return err
-		}
+	key := "proxy|" + identity
+	if blocked == 0 && retry == 0 {
+		a.queueCooldownWrite(key, "DELETE FROM proxy_state WHERE identity=?", identity)
+	} else {
+		a.queueCooldownWrite(key, "INSERT OR REPLACE INTO proxy_state(identity,blocked_until,retry_at) VALUES(?,?,?)", identity, blocked, retry)
 	}
-	return tx.Commit()
 }
 
 func (a *App) restoreProxyState() error {
+	now := time.Now()
 	rows, err := a.queryRows(a.ctx, "SELECT identity,blocked_until,retry_at FROM proxy_state")
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	a.proxies.mu.Lock()
-	defer a.proxies.mu.Unlock()
-	a.proxies.initStateLocked()
+	// Startup runs before the listeners.
+	a.proxies.blocked = make(map[string]time.Time)
+	a.proxies.retryAt = make(map[string]time.Time)
+	expired := false
 	for _, v := range rows {
 		row := shared.Obj(v)
 		identity := shared.Str(row["identity"])
@@ -379,53 +347,51 @@ func (a *App) restoreProxyState() error {
 		if retry := time.UnixMilli(shared.Integer(row["retry_at"])); retry.After(now) {
 			a.proxies.retryAt[identity] = retry
 		}
+		if a.proxies.blocked[identity].IsZero() && a.proxies.retryAt[identity].IsZero() {
+			expired = true
+		}
 	}
+	if expired {
+		_ = a.exec("DELETE FROM proxy_state WHERE COALESCE(blocked_until,0)<=? AND COALESCE(retry_at,0)<=?", now.UnixMilli(), now.UnixMilli())
+	}
+	options, configErr := routing.ResolveOutboundProxy(nil, a.cfg["outbound_proxy"])
+	a.configureProxy(options, configErr)
 	return nil
 }
 
 func (a *App) forgetProxyClients(addresses []routing.ProxyEndpoint) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if addresses == nil {
-		for key, client := range a.clients {
+	for key, client := range a.clients {
+		if addresses == nil || slices.ContainsFunc(addresses, func(endpoint routing.ProxyEndpoint) bool { return endpoint.URL == key.proxy }) {
 			client.CloseIdleConnections()
 			delete(a.clients, key)
-		}
-		return
-	}
-	for _, endpoint := range addresses {
-		if client := a.clients[endpoint.URL]; client != nil {
-			client.CloseIdleConnections()
-			delete(a.clients, endpoint.URL)
 		}
 	}
 }
 
-func (a *App) resetOutboundProxies() {
-	a.proxies.mu.Lock()
-	if a.proxies.probeCancel != nil {
-		a.proxies.probeCancel()
+// Publish the validated settings and manual endpoints together. A startup
+// configuration error remains visible to callers until the settings are fixed.
+func (a *App) configureProxy(options shared.M, configErr error) *managedProxyRuntime {
+	manager := &a.proxies
+	var endpoints []routing.ProxyEndpoint
+	if configErr == nil && shared.Truth(options["enabled"]) && options["source"] == "manual" {
+		endpoints = routing.ManualProxyEndpoints(shared.Arr(options["urls"]))
 	}
-	old := a.proxies.current
-	a.proxies.current = nil
-	a.proxies.key, a.proxies.selected = "", ""
-	a.proxies.generation++
-	a.proxies.endpoints = nil
-	a.proxies.claimCursor = 0
-	a.proxies.initStateLocked()
-	stop := old != nil && old.references == 0
-	if old != nil {
-		old.retired = true
-		if stop {
-			delete(a.proxies.runtimes, old)
-		}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.probeCancel != nil {
+		manager.probeCancel()
 	}
-	a.proxies.mu.Unlock()
-	if stop {
-		old.stop()
+	old := manager.current
+	manager.current, manager.refreshing = nil, nil
+	manager.options, manager.configErr = options, configErr
+	manager.generation++
+	manager.selected, manager.claimCursor, manager.endpoints = "", 0, nil
+	if len(endpoints) > 0 {
+		a.setProxyEndpointsLocked(endpoints, true)
 	}
-	a.forgetProxyClients(nil)
-	shared.Wake(a.proxyHealthReschedule)
+	return manager.retireLocked(old)
 }
 
 func (a *App) closeOutboundProxies() {

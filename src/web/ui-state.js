@@ -1,5 +1,6 @@
 'use strict';
 
+const PAGE_REFRESH_INTERVAL_MS = 30000;
 const PAGES = [
   ['dashboard', '仪表盘', 'dashboard'], '|',
   ['accounts', '账号', 'users'], ['claims', '领卡', 'gift'], ['keys', '密钥', 'key'], '|',
@@ -17,7 +18,18 @@ globalThis.Z2AUI = (() => {
     for (const [key, value] of Object.entries(values)) {
       if (value !== undefined && value !== null && value !== '') query.set(key, String(value));
     }
-    return `#/${pages.includes(page) ? page : 'dashboard'}${query.size ? '?' + query : ''}`;
+    const search = query.toString();
+    return `#/${pages.includes(page) ? page : 'dashboard'}${search ? '?' + search : ''}`;
+  }
+  const usageStatuses = Object.freeze({ success: '成功', busy: '忙碌', incomplete: '未完成', failed: '失败', canceled: '已取消' });
+  // Like the server's failed filter, group legacy errors and unclassified rows.
+  function usageStatusLabel(status) {
+    return Object.prototype.hasOwnProperty.call(usageStatuses, status) ? usageStatuses[status] : usageStatuses.failed;
+  }
+  function usageTokens(total, input, output) {
+    if (total != null) return Number(total);
+    if (input == null && output == null) return null;
+    return Number(input ?? 0) + Number(output ?? 0);
   }
   function usageTimeline(stats, fallbackNow = Date.now()) {
     const end = Number(stats.range_end) || fallbackNow;
@@ -36,7 +48,7 @@ globalThis.Z2AUI = (() => {
       const row = known.get(bucket);
       const input = number(row?.tin), output = number(row?.tout), cached = number(row?.cached_tokens);
       rows.push({ bucket, reqs: Number(row?.reqs) || 0, input, output, cached,
-        tokens: input + output, rate: input > 0 ? cached / input * 100 : null,
+        tokens: usageTokens(row?.tokens, input, output), rate: input > 0 ? cached / input * 100 : null,
         partial: ts < start + offset * 60000 || ts + step > shifted });
     }
     return { rows, offset };
@@ -64,5 +76,5 @@ globalThis.Z2AUI = (() => {
       return `${gap}<button type="button" ${attribute}="${page}" aria-label="第 ${page} 页"${active}>${page}</button>`;
     }).join('');
   }
-  return Object.freeze({ readRoute, routeHash, usageTimeline, paginate, sortRows, pageNumberButtons });
+  return Object.freeze({ readRoute, routeHash, usageStatuses, usageStatusLabel, usageTokens, usageTimeline, paginate, sortRows, pageNumberButtons });
 })();

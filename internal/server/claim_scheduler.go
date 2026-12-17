@@ -82,11 +82,13 @@ func (a *App) dailyClaimSchedule() (shared.M, error) {
 		if last["status"] == "interrupted" && run.Pending > 0 {
 			run.Status = "interrupted"
 		}
-		last = shared.Obj(shared.ParseBytes(shared.JSONBytes(run), nil))
+	}
+	if run != nil {
+		last = run.report()
 	}
 	return shared.M{
 		"enabled": enabled, "time": at, "timezone": "Asia/Shanghai", "next_run_at": next,
-		"last_run": scheduledClaimReport(last), "browser_window": browserWindow,
+		"last_run": last, "browser_window": browserWindow,
 		"next_retry_at": last["next_retry_at"], "retry_deadline": last["retry_deadline"],
 		"pending": last["pending"], "pending_manual": last["pending_manual"],
 		"failed": last["failed"], "unconfirmed": shared.Integer(last["unconfirmed"]),
@@ -105,7 +107,7 @@ func (a *App) scheduledClaimCheckpoint(now time.Time) (shared.M, error) {
 	if err := a.saveScheduledClaims(run); err != nil {
 		return nil, err
 	}
-	return shared.Obj(shared.ParseBytes(shared.JSONBytes(run), nil)), nil
+	return run.snapshot(), nil
 }
 
 func (a *App) rescheduleClaims() {

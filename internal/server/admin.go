@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,7 +56,11 @@ func (a *App) AdminHandler() http.Handler {
 		b := shared.M{}
 		if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
 			var e error
-			b, e = readBody(w, r)
+			if r.Method == "POST" && r.URL.Path == "/api/accounts/import" {
+				b, e = readAccountImportBody(w, r)
+			} else {
+				b, e = readBody(w, r)
+			}
 			if e != nil {
 				f := e.(*fault.Failure)
 				writeJSON(w, f.Status, shared.M{"ok": false, "error": f.Message})
@@ -138,22 +143,30 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		_, err := a.db.ExecContext(ctx, "DELETE FROM admin_sessions WHERE token_hash=?", shared.Hash(adminSessionToken(r)))
 		return wrap(ok, err)
 	case "GET /api/runtime-info":
-		cfg := a.config("host", "poll_interval_sec")
-		return shared.M{"web_port": a.webPort, "gateway_port": a.gatewayPort, "host": cfg["host"], "app_version": a.zcodeVersion(), "version": a.version, "inference_driver": settings.InferenceDriver, "backend": "go", "poll_interval_sec": cfg["poll_interval_sec"], "account_operation_concurrency": settings.AccountOperationConcurrency}, 200, nil
+		cfg := a.config()
+		return shared.M{"web_port": a.webPort, "gateway_port": a.gatewayPort, "host": cfg["host"], "app_version": cfg["zcode_app_version"], "version": a.version, "inference_driver": settings.InferenceDriver, "backend": "go", "poll_interval_sec": cfg["poll_interval_sec"], "account_operation_concurrency": settings.AccountOperationConcurrency}, 200, nil
 	case "GET /api/accounts":
-		if r.URL.Query().Get("view") == "claims" {
-			rows, err := a.queryRows(ctx, "SELECT * FROM accounts ORDER BY created_at,id")
+		query := r.URL.Query()
+		switch query.Get("view") {
+		case "claims":
+			refresh := query.Get("refresh_names") == "1"
+			rows, err := a.queryRows(ctx, "SELECT id,label,customer_id,family,proxy_url,enc_tokens,status,device_mid FROM accounts ORDER BY created_at,id")
 			if err != nil {
 				return wrap(nil, err)
+			}
+			if refresh {
+				a.addPlatformNames(ctx, rows)
 			}
 			accounts := make([]any, 0, len(rows))
 			for _, value := range rows {
 				account := shared.Obj(value)
-				accounts = append(accounts, shared.M{"id": account["id"], "label": account["label"], "customer_id": account["customer_id"], "platform_name": a.cachedPlatformName(account)})
+				if !refresh {
+					account["platform_name"] = a.cachedPlatformName(account)
+				}
+				accounts = append(accounts, shared.M{"id": account["id"], "label": account["label"], "customer_id": account["customer_id"], "platform_name": account["platform_name"]})
 			}
 			return accounts, 200, nil
-		}
-		if r.URL.Query().Get("view") == "groups" {
+		case "groups":
 			return wrap(a.queryRows(ctx, "SELECT id,label,customer_id,family,group_id,status FROM accounts ORDER BY created_at,id"))
 		}
 		summary, err := a.summary(ctx)
@@ -169,7 +182,9 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 	case "POST /api/accounts/registration":
 		return a.startRegistration(b)
 	case "GET /api/accounts/registration":
-		return a.registrationStatus(), 200, nil
+		query := r.URL.Query()
+		offset, _ := strconv.Atoi(query.Get("after"))
+		return a.registrationStatus(query.Get("task"), offset), 200, nil
 	case "POST /api/accounts/registration/cancel":
 		return a.cancelRegistration(), 200, nil
 	case "POST /api/accounts/oauth/start":
@@ -197,21 +212,36 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		for i, v := range notified {
 			notified[i] = publicFlow(shared.Obj(v))
 		}
+		if r.URL.Query().Get("view") == "notified" {
+			a.mu.Lock()
+			watching := len(a.flowLocks) != 0
+			a.mu.Unlock()
+			return shared.M{"notified": notified, "watching": watching}, 200, nil
+		}
 		pending, err := a.pendingFlows(ctx)
 		return wrap(shared.M{"pending": pending, "notified": notified}, err)
 	case "POST /api/accounts/oauth/ack":
 		ids := shared.Arr(b["flow_ids"])
-		n := 0
+		args := []any{shared.NowMS()}
 		for _, v := range ids {
-			if n >= 50 {
+			if len(args) > 50 {
 				break
 			}
 			if id, ok := v.(string); ok && id != "" {
-				_ = a.exec("UPDATE oauth_flows SET noticed_at=? WHERE flow_id=?", shared.NowMS(), id)
-				n++
+				args = append(args, id)
 			}
 		}
-		return shared.M{"ok": true, "acked": n}, 200, nil
+		if len(args) == 1 {
+			return shared.M{"ok": true, "acked": 0}, 200, nil
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)-1), ",")
+		result, err := a.db.ExecContext(ctx, "UPDATE oauth_flows SET noticed_at=? WHERE noticed_at IS NULL AND flow_id IN ("+placeholders+")", args...)
+		if err != nil {
+			a.log.Printf("保存授权通知状态失败: %v", err)
+			return adminError(503, "暂时无法确认授权通知")
+		}
+		n, err := result.RowsAffected()
+		return wrap(shared.M{"ok": true, "acked": n}, err)
 	case "GET /api/dashboard":
 		return a.dashboard(r)
 	case "GET /api/claims/discover":
@@ -236,6 +266,9 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		session := a.cancelClaimVerification(shared.Str(b["verification_session"]))
 		return ok, 200, a.logBrowserClaimVerification(session, b)
 	case "GET /api/claims/schedule":
+		if r.URL.Query().Get("view") == "settings" {
+			return shared.M{"enabled": shared.Truth(a.configValue("daily_claim_enabled")), "time": a.dailyClaimTime()}, 200, nil
+		}
 		return wrap(a.dailyClaimSchedule())
 	case "POST /api/claims/claim":
 		if !shared.Truth(b["account_id"]) || !shared.Truth(b["plan_id"]) {
@@ -267,7 +300,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return rows, 200, nil
 	case "GET /api/usage/stats":
-		return a.usageStats(r), 200, nil
+		return wrap(a.usageStats(r))
 	case "GET /api/usage/logs":
 		if r.URL.Query().Has("page") {
 			return a.pagedUsageLogs(r)
@@ -276,10 +309,10 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		if err := selection.filterStatus(r.URL.Query().Get("status")); err != nil {
 			return adminError(http.StatusBadRequest, err.Error())
 		}
-		rows := a.rowsContext(ctx, "SELECT "+usageLogColumns+" FROM "+usageLogWithLabels+selection.where()+" ORDER BY u.ts DESC LIMIT ?", append(selection.args, limitQuery(r, 100, 500))...)
-		return publicUsageLogs(rows), 200, nil
+		rows, err := a.queryRows(ctx, "SELECT "+usageLogColumns+" FROM "+usageLogWithLabels+selection.where()+" ORDER BY u.ts DESC LIMIT ?", append(selection.args, limitQuery(r, 100, 500))...)
+		return wrap(publicUsageLogs(rows), err)
 	case "GET /api/performance":
-		return a.performance(limitQuery(r, 100, 1000)), 200, nil
+		return wrap(a.performance(ctx, limitQuery(r, 100, 1000)))
 	case "GET /api/keys":
 		return wrap(a.listKeys())
 	case "POST /api/keys":
@@ -317,21 +350,14 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		install := r.Method == "POST"
 		downloadBrowser, valid := b["install_browser"].(bool)
 		if install && !valid {
-			return adminError(400, "须明确选择是否安装 Chromium")
+			return adminError(400, "须明确选择是否安装 Chromium 无头浏览器")
 		}
-		options := shared.Obj(a.configValue("http", "captcha"))
-		for _, key := range []string{"node_path", "jsdom_path", "playwright_path", "browser_path", "browser_backend", "browser_headless", "browser_display"} {
+		options := maps.Clone(shared.Obj(a.configValue("http", "captcha")))
+		query := r.URL.Query()
+		for _, key := range []string{"node_path", "playwright_path", "browser_path"} {
 			value, present := b[key]
 			if !install {
-				present = r.URL.Query().Has(key)
-				text := r.URL.Query().Get(key)
-				value = text
-				if present && key == "browser_headless" {
-					if text != "true" && text != "false" {
-						return adminError(400, "browser_headless 必须为 true 或 false")
-					}
-					value = text == "true"
-				}
+				value, present = query.Get(key), query.Has(key)
 			}
 			if present {
 				if len(shared.Str(value)) > 4096 || captchasdk.ValidateCaptchaOptions(shared.M{key: value}) != nil {
@@ -345,19 +371,19 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return a.cachedCaptchaRuntimeStatus(ctx, options), 200, nil
 	case "GET /api/settings/proxy/mihomo":
-		if r.URL.Query().Has("path") {
-			path := r.URL.Query().Get("path")
-			if len(path) > 4096 || routing.ValidateOutboundProxyFields(shared.M{"mihomo_path": path}) != nil {
-				return adminError(400, "Mihomo 可执行文件路径无效")
-			}
-			return a.mihomoStatusForPath(path), 200, nil
+		query := r.URL.Query()
+		path := query.Get("path")
+		if !query.Has("path") {
+			path = shared.Str(a.configValue("outbound_proxy", "mihomo_path"))
+		} else if len(path) > 4096 || routing.ValidateOutboundProxyFields(shared.M{"mihomo_path": path}) != nil {
+			return adminError(400, "Mihomo 可执行文件路径无效")
 		}
-		return a.mihomoStatus(), 200, nil
+		return a.mihomoStatusForPath(path), 200, nil
 	case "POST /api/settings/proxy/nodes":
-		if e := routing.ValidateOutboundProxyFields(b["outbound_proxy"]); e != nil {
+		options, e := routing.ResolveOutboundProxy(shared.Obj(a.configValue("outbound_proxy")), b["outbound_proxy"])
+		if e != nil {
 			return adminError(400, e.Error())
 		}
-		options := shared.Merge(shared.Obj(a.configValue("outbound_proxy")), shared.Obj(b["outbound_proxy"]))
 		result, e := a.outboundProxyNodes(ctx, options)
 		if e != nil {
 			return adminError(400, routing.AsProxyFailure(e).Message)
@@ -370,10 +396,11 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return result, 200, nil
 	case "POST /api/settings/proxy/test":
-		if e := routing.ValidateOutboundProxy(b["outbound_proxy"]); e != nil {
+		options, e := routing.ResolveOutboundProxy(nil, b["outbound_proxy"])
+		if e != nil {
 			return adminError(400, e.Error())
 		}
-		result, e := a.testOutboundProxies(ctx, shared.Obj(b["outbound_proxy"]))
+		result, e := a.testOutboundProxies(ctx, options)
 		if e != nil {
 			return adminError(502, routing.AsProxyFailure(e).Message)
 		}
@@ -439,8 +466,12 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 					if p != "" && !routing.ValidProxy(p) {
 						return adminError(400, "proxy_url 仅支持 http(s)://host:port")
 					}
-					fields["proxy_url"] = shared.Nullable(p)
 					proxyChanged = p != shared.Str(account["proxy_url"])
+					if proxyChanged {
+						fields["proxy_url"] = shared.Nullable(p)
+					} else {
+						delete(fields, "proxy_url")
+					}
 				}
 				var err error
 				if _, moves := fields["group_id"]; moves {

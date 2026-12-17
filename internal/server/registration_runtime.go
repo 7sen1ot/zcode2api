@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,12 @@ import (
 	"zcode2api/internal/platform"
 	routing "zcode2api/internal/proxy"
 	"zcode2api/internal/shared"
+)
+
+// Worker protocol; keep in sync with python/zcode_app/exit_codes.py.
+const (
+	registrationResultWriteFailed        = 74
+	registrationRuntimeDependencyMissing = 78
 )
 
 type registrationAttempt struct {
@@ -32,9 +39,6 @@ type registrationAttempt struct {
 // page. Python supplies only the matching client; Node owns the browser server.
 func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOptions) error {
 	options := shared.Obj(a.configValue("http", "captcha"))
-	if headless, explicit := o.Environment["ZAI_HEADLESS"]; explicit {
-		options["browser_headless"] = headless == "1"
-	}
 	status := a.captchaRuntimeStatus(ctx, options)
 	if !shared.Truth(shared.Obj(status["node"])["available"]) {
 		return fmt.Errorf("请先在设置页配置可用的 Node.js 运行时")
@@ -44,7 +48,7 @@ func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOpt
 		return fmt.Errorf("设置页的 Playwright 不可用，请在设置页修正依赖目录或安装浏览器运行时")
 	}
 	if !shared.Truth(status["browser_ready"]) {
-		return fmt.Errorf("设置页的浏览器运行时尚未就绪，请检查浏览器路径与显示配置")
+		return fmt.Errorf("请在设置页检查浏览器路径或安装 Chromium 无头浏览器")
 	}
 	helper, err := a.browserHelper()
 	if err != nil {
@@ -63,11 +67,6 @@ func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOpt
 	o.Browser["browser_helper"], err = filepath.Abs(helper)
 	if err != nil {
 		return err
-	}
-	if shared.Truth(status["browser_headless"]) {
-		o.Environment["ZAI_HEADLESS"] = "1"
-	} else {
-		o.Environment["ZAI_HEADLESS"] = "0"
 	}
 	version := shared.Str(driver["version"])
 	packages := filepath.Join(o.Data, "python-clients", shared.Hash(o.Python + ":" + version)[:16])
@@ -95,6 +94,8 @@ func (a *App) prepareRegistrationRuntime(ctx context.Context, o *registrationOpt
 		return fmt.Errorf("注册用 Python 客户端准备失败，请检查 pip 与依赖；%s；日志：%s", shared.Str(result["error"]), logPath)
 	}
 	o.PythonPackages = shared.Str(result["packages"])
+	o.Browser["ocr_python"] = o.Python
+	o.Browser["ocr_packages"] = o.PythonPackages
 	return nil
 }
 
@@ -158,16 +159,36 @@ func (a *App) runRegistrationAttempt(parent context.Context, id string, index in
 		platform.KillBrowserProcess(command)
 	}
 	data, readErr := accountdata.ReadClientCredentialFile(filepath.Join(workspace, "result.json"), 1<<20)
-	if readErr != nil || json.Unmarshal(data, &result) != nil {
-		result.ExitCode = 1
-		result.Error = "注册进程未返回有效结果，请查看日志及 Python/Playwright 依赖"
-		if ctx.Err() != nil {
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		fmt.Fprintf(log, "读取注册结果失败: %v\n", readErr)
+		result.Error, result.StopScope = "无法读取注册结果，请检查存储状态及文件权限，详见日志", "batch"
+		return result
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == registrationResultWriteFailed {
+		result.Error, result.StopScope = "注册结果写入失败，请检查存储状态及文件权限，详见日志", "batch"
+		return result
+	}
+	if readErr != nil {
+		result.Error, result.StopScope = "注册进程未生成结果文件，请查看日志", "job"
+		switch {
+		case ctx.Err() != nil:
 			result.Error = "注册已取消或超时"
-		} else {
-			result.StopScope = "batch"
+		case errors.Is(runErr, exec.ErrNotFound), errors.Is(runErr, os.ErrNotExist), errors.Is(runErr, os.ErrPermission),
+			exitErr != nil && exitErr.ExitCode() == registrationRuntimeDependencyMissing:
+			result.Error, result.StopScope = "注册运行环境不可用，请查看日志及 Python/Playwright 依赖", "batch"
+		case runErr != nil:
+			result.Error = "注册进程异常退出且未生成结果文件，请查看日志"
 		}
 		return result
 	}
+	decoded := result
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		fmt.Fprintf(log, "解析注册结果失败: %v\n", err)
+		result.Error, result.StopScope = "注册结果 JSON 损坏或格式无效，请查看日志", "job"
+		return result
+	}
+	result = decoded
 	if result.ExitCode != 0 && result.Error == "" {
 		result.Error = "注册未完成，请查看对应日志"
 	}
