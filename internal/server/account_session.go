@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 )
 
 type profileEntry struct {
-	Key   string
+	Key   uint64
 	Name  any
 	Until int64
 	Done  chan struct{}
@@ -76,6 +77,9 @@ func (a *App) updateAccountStatusIfCurrent(snapshot, balance, fields shared.M) (
 		return status, err
 	}
 	id := shared.Str(snapshot["id"])
+	if balance != nil && a.balances.alreadyAppliedLocked(id, balance) {
+		return status, nil
+	}
 	if err := a.persistAccountFields(id, fields); err != nil {
 		return status, err
 	}
@@ -93,7 +97,7 @@ func (a *App) encryptedTokenChanges(account, changes shared.M) (shared.M, error)
 			delete(enc, key)
 			continue
 		}
-		ciphertext, err := accountdata.Encrypt(shared.Str(value), a.secret)
+		ciphertext, err := a.credentials.Encrypt(shared.Str(value))
 		if err != nil {
 			return nil, err
 		}
@@ -224,8 +228,12 @@ func profileName(p shared.M) any {
 	return nil
 }
 
-func profileCacheKey(r shared.M) string {
-	return shared.Hash(shared.Str(r["enc_tokens"]) + "\x00" + shared.Str(r["family"]) + "\x00" + shared.Str(r["proxy_url"]))
+// This process-local key only invalidates cached display names. Do not keep
+// the account's entire credentials or proxy URL alive in the name cache.
+var profileSeed = maphash.MakeSeed()
+
+func profileCacheKey(r shared.M) uint64 {
+	return maphash.Comparable(profileSeed, [3]string{shared.Str(r["enc_tokens"]), shared.Str(r["family"]), shared.Str(r["proxy_url"])})
 }
 
 // Profile is authenticated with the ZCode login, never a linked business token.
@@ -272,9 +280,10 @@ func (a *App) refreshLoginProfile(ctx context.Context, r shared.M, tokens map[st
 // the claims page must not start an upstream request just to display a name.
 func (a *App) cachedPlatformName(r shared.M) any {
 	var name any
+	key := profileCacheKey(r)
 	a.mu.Lock()
 	cached := a.profiles[shared.Str(r["id"])]
-	if cached != nil && cached.Key == profileCacheKey(r) {
+	if cached != nil && cached.Key == key {
 		select {
 		case <-cached.Done:
 			name = cached.Name
@@ -332,8 +341,9 @@ func (a *App) platformName(ctx context.Context, r shared.M) any {
 			}
 			if current, err := a.readAccount(ctx, id); err == nil && a.sameLoginSession(r, current) {
 				r, tokens = current, a.accountTokens(current)
+				key = profileCacheKey(current)
 				a.mu.Lock()
-				entry.Key = profileCacheKey(current)
+				entry.Key = key
 				a.mu.Unlock()
 			}
 		}

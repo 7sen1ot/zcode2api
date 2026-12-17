@@ -12,6 +12,8 @@ import (
 	"zcode2api/internal/shared"
 )
 
+type businessRefreshKey struct{ id, tokens string }
+
 type businessTokenFlight struct {
 	done  chan struct{}
 	token string
@@ -124,10 +126,10 @@ func (a *App) accountBusinessToken(ctx context.Context, account shared.M, reject
 	if valid && ((expiry > shared.NowMS()+120000) || (expiry == 0 && shared.Integer(tokens["business_token_obtained_at"])+300000 > shared.NowMS())) {
 		return token, nil
 	}
-	key := shared.Str(account["id"]) + ":" + shared.Hash(shared.Str(account["enc_tokens"]))
+	key := businessRefreshKey{shared.Str(account["id"]), shared.Str(account["enc_tokens"])}
 	a.mu.Lock()
 	if a.businessRefreshes == nil {
-		a.businessRefreshes = map[string]*businessTokenFlight{}
+		a.businessRefreshes = make(map[businessRefreshKey]*businessTokenFlight)
 	}
 	flight := a.businessRefreshes[key]
 	if flight == nil {

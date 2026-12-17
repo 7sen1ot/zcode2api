@@ -41,11 +41,12 @@ func (a *App) GatewayHandler() http.Handler {
 		} else if strings.HasPrefix(r.URL.Path, "/v1/responses") {
 			protocol = "responses"
 		}
-		k, f := a.authenticate(r)
+		identity, f := a.authenticate(r)
 		if f != nil {
 			a.rejectBeforeBody(w, r, f, protocol)
 			return
 		}
+		k := identity.Key
 		path := r.URL.Path
 		switch {
 		case r.Method == "GET" && (path == "/v1/models" || strings.HasPrefix(path, "/v1/models/")):
@@ -133,7 +134,7 @@ func (a *App) GatewayHandler() http.Handler {
 				a.handleCountTokens(w, r, body, model, level)
 				return
 			}
-			a.handleInference(w, r, body, k, protocol, model, level, &requestTiming{start: started, preparing: preparing})
+			a.handleInference(w, r, body, identity, protocol, model, level, &requestTiming{start: started, preparing: preparing})
 			return
 		}
 		writeJSON(w, 404, shared.M{"error": shared.M{"type": "invalid_request_error", "code": "not_found", "message": "未知路径 " + r.Method + " " + path}})
@@ -235,7 +236,8 @@ func (a *App) sendFailure(w http.ResponseWriter, f *fault.Failure, protocol stri
 	writeJSON(w, status, body)
 }
 
-func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k shared.M, protocol, model, level string, timing *requestTiming) {
+func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body shared.M, identity gatewayIdentity, protocol, model, level string, timing *requestTiming) {
+	k := identity.Key
 	options, e := parseResponseOptions(body, protocol)
 	if e != nil {
 		a.sendFailure(w, e.(*fault.Failure), protocol)
@@ -251,9 +253,7 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 	if source.QuerySource != "" {
 		w.Header().Set("X-Zcode-Query-Source", source.QuerySource)
 	}
-	// Continuation overrides replace top-level fields. The original input is
-	// kept separately for storing just this turn in the response history.
-	payload := maps.Clone(body)
+	payload := body
 	var previous responseEntry
 	if protocol == "responses" && shared.Truth(body["previous_response_id"]) {
 		if err := wire.ValidateResponseInput(body["input"]); err != nil {
@@ -266,6 +266,9 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 			return
 		}
 		previous = entry
+		// Only continuation overrides mutate the payload. Store the original
+		// input separately so the history records just this turn.
+		payload = maps.Clone(body)
 		payload["input"] = previous.History.withInput(inputItems(body["input"]))
 	}
 	var keepTools bool
@@ -331,19 +334,25 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 	id := prefix + shared.UUID()
 	keyID := shared.Str(k["id"])
 	sessionID := conversationSessionID(r.Header, shared.Obj(body["metadata"]), keyID, previous.SessionID)
-	if sessionID == "" && protocol == "responses" {
-		sessionID = shared.Hash(keyID + ":responses:" + shared.Hash(id)[:24])[:32]
+	// Responses keeps the session for continuations. Anonymous Chat and
+	// Messages requests share only the key's account preference across turns.
+	conversation := sessionID != "" || protocol == "responses"
+	if sessionID == "" {
+		sessionID = shared.Random(16)
 	}
 	affinity, sticky := keyID, shared.Num(k["sticky_minutes"])
-	if sessionID != "" {
-		affinity = "session:" + shared.Hash(sessionID + ":" + strings.ToLower(model))[:32]
+	if conversation {
 		sticky = math.Max(0, shared.Num(a.configValue("conversation_affinity_minutes")))
-	} else {
-		// Anonymous requests may share a key's account preference. Each gets
-		// its own upstream session, stable across all attempts of this request.
-		sessionID = shared.Hash(id)[:32]
+		if sticky > 0 {
+			affinity = "session:" + sessionID + ":" + model
+		}
 	}
-	o := inferOptions{Key: k, KeyHash: shared.Hash(bearer(r)), Body: payload, Upstream: upstream, Tools: tools, Source: source, Protocol: protocol, Model: model, Level: level, ID: id, IP: a.ip(r), SessionID: sessionID, Affinity: affinity, Sticky: sticky, Stream: options.stream, Timing: timing}
+	o := inferOptions{
+		gatewayIdentity: identity, Upstream: upstream, Tools: tools, Source: source,
+		Protocol: protocol, Model: model, Level: level, ID: id, SessionID: sessionID,
+		Affinity: affinity, Sticky: sticky, Stream: options.stream, Timing: timing,
+		WebSearchBeta: wire.NeedsWebSearchBeta(upstream.Body, protocol),
+	}
 	if protocol == "anthropic" {
 		o.AnthropicBeta = r.Header.Values("Anthropic-Beta")
 	}
@@ -377,8 +386,15 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 	if protocol == "responses" {
 		response["store"] = options.store
 	}
+	var encoded []byte
 	if options.store {
 		entry := responseEntry{Key: keyID, SessionID: sessionID, Response: response}
+		if stream == nil {
+			encoded = shared.JSONBytes(response)
+			entry.Bytes = len(encoded)
+		} else {
+			entry.Bytes = shared.JSONSize(response)
+		}
 		// Keep the instruction layout stable when the next turn omits a mode.
 		if instructions.Mode == "history" || instructions.Mode == "scoped" {
 			entry.InstructionMode = instructions.Mode
@@ -395,6 +411,7 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 		}
 		storageReason = a.responses.remember(entry, previous.History, inputItems(body["input"]), result.ContinuationItem())
 		if storageReason != "" {
+			encoded = nil // The response now includes the storage error.
 			response["store"] = false
 			response["x_zcode_storage_error"] = shared.M{"code": storageReason, "message": "本轮已生成，历史超过保存上限。下一轮请显式提交会话历史。"}
 			a.log.Printf("response %s 未保存: %s", id, storageReason)
@@ -405,5 +422,8 @@ func (a *App) handleInference(w http.ResponseWriter, r *http.Request, body, k sh
 		return
 	}
 	w.Header().Set("X-Retry-Attempts", fmt.Sprint(result.Attempts))
-	writeJSON(w, 200, response)
+	if encoded == nil {
+		encoded = shared.JSONBytes(response)
+	}
+	writeJSONBytes(w, 200, encoded)
 }

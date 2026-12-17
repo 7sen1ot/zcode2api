@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"iter"
@@ -168,8 +169,59 @@ func (a *App) dailyClaimCandidateScope(account shared.M) string {
 	return shared.JSONHash([]any{a.origin, shared.Str(account["id"]), account["customer_id"], account["device_mid"], identity["user_id"]})
 }
 
+type dailyClaimCandidates map[string]shared.M
+
 // Each delivery has its own cache deadline. Reading the cache or receiving
 // other cards on a later visit must not extend an earlier delivery.
+func (c dailyClaimCandidates) add(plan shared.M, cachedAt, now int64) {
+	ttl := dailyClaimCandidateTTL.Milliseconds()
+	if cachedAt <= now-ttl || cachedAt > now {
+		return
+	}
+	end := shared.Integer(accountdata.SecondsMS(plan["ends_at"]))
+	if end <= now {
+		return // Never retain a delivery with unknown or expired validity.
+	}
+	c[shared.Str(plan["plan_id"])] = shared.M{"plan": plan, "cached_at": cachedAt, "expires_at": min(end, cachedAt+ttl)}
+}
+
+// Older versions discarded delivery metadata. Only a recent attempt on this
+// account, after its creation, can identify a missing candidate.
+func (c dailyClaimCandidates) recoverLegacy(tx *sql.Tx, account shared.M, now int64) error {
+	rows, err := storage.Query(tx, `SELECT plan_id,MAX(ts) AS attempted_at FROM claim_log
+		WHERE account_id=? AND ok=0 AND ts>? AND ts>=? AND ts<=?
+		AND code IN ('3012','upstream_risk_blocked','F001','captcha_risk_blocked','captcha_interaction_required',
+			'captcha_verification_failed','captcha_runtime_error','captcha_timeout','captcha_expired','claim_request_failed')
+		GROUP BY plan_id`, account["id"], now-dailyClaimCandidateTTL.Milliseconds(), account["created_at"], now)
+	if err != nil {
+		return err
+	}
+	missing := map[string]int64{}
+	for _, value := range rows {
+		row := shared.Obj(value)
+		if id := shared.Str(row["plan_id"]); id != "" && c[id] == nil {
+			missing[id] = shared.Integer(row["attempted_at"])
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	rows, err = storage.Query(tx, "SELECT last_balance FROM accounts WHERE last_balance IS NOT NULL")
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		for _, value := range dailyFreePlans(shared.Arr(accountdata.BalanceData(shared.Obj(row))["plans"])) {
+			plan := shared.Obj(value)
+			if attemptedAt, ok := missing[shared.Str(plan["plan_id"])]; ok {
+				// Copy public campaign metadata only, never another account's balance or user_plan_id.
+				c.add(shared.M{"plan_id": plan["plan_id"], "name": plan["name"], "ends_at": plan["ends_at"], "entitlements": plan["entitlements"]}, attemptedAt, now)
+			}
+		}
+	}
+	return nil
+}
+
 func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, int64, error) {
 	id := shared.Str(account["id"])
 	scope := a.dailyClaimCandidateScope(account)
@@ -185,86 +237,63 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, int6
 	defer tx.Rollback()
 	// Read ownership and candidates together. Discard a late response if the
 	// account was deleted or replaced while the upstream request was in flight.
-	rows, err := storage.Query(tx, `SELECT a.id,a.customer_id,a.device_mid,a.enc_tokens,a.last_balance,s.v AS candidate_cache
+	rows, err := storage.Query(tx, `SELECT a.id,a.created_at,a.customer_id,a.device_mid,a.enc_tokens,a.last_balance,s.v AS candidate_cache
 		FROM accounts a LEFT JOIN settings s ON s.k=? WHERE a.id=?`, key, id)
 	if err != nil {
 		return nil, 0, err
 	}
 	current := firstRow(rows)
-	if current == nil || a.dailyClaimCandidateScope(current) != scope {
+	if current == nil || current["created_at"] != account["created_at"] ||
+		current["customer_id"] != account["customer_id"] || current["device_mid"] != account["device_mid"] ||
+		current["enc_tokens"] != account["enc_tokens"] && a.dailyClaimCandidateScope(current) != scope {
 		return []any{}, 0, nil
 	}
 	now := shared.NowMS()
-	cacheCutoff := now - dailyClaimCandidateTTL.Milliseconds()
-	claimCutoff := now - (24 * time.Hour).Milliseconds()
 	savedJSON := shared.Str(current["candidate_cache"])
-	saved := shared.Obj(shared.Parse(savedJSON, nil))
-	candidates := map[string]shared.M{}
-	add := func(plan shared.M, cachedAt int64) {
-		if cachedAt <= cacheCutoff || cachedAt > now {
-			return
-		}
-		end := shared.Integer(accountdata.SecondsMS(plan["ends_at"]))
-		if end <= now {
-			return // Never retain a delivery with unknown or expired validity.
-		}
-		expiresAt := min(end, cachedAt+dailyClaimCandidateTTL.Milliseconds())
-		candidates[shared.Str(plan["plan_id"])] = shared.M{"plan": plan, "cached_at": cachedAt, "expires_at": expiresAt}
+	var saved shared.M
+	if savedJSON != "" {
+		saved = shared.Obj(shared.Parse(savedJSON, nil))
 	}
+	needsRecovery := shared.Integer(saved["recovery_version"]) < dailyClaimCandidateRecoveryVersion
+	checkedAt := int64(0)
+	candidates := dailyClaimCandidates{}
 	if saved["scope"] == scope {
-		for _, value := range shared.Arr(saved["plans"]) {
+		checkedAt = shared.Integer(saved["checked_at"])
+		entries := shared.Arr(saved["plans"])
+		if fresh == nil && !needsRecovery && len(entries) == 0 {
+			return []any{}, checkedAt, nil
+		}
+		for _, value := range entries {
 			entry := shared.Obj(value)
 			// Older entries have no per-card timestamp. The account's checked_at
 			// may belong to an empty refresh, so it cannot date those cards.
-			add(shared.Obj(entry["plan"]), shared.Integer(entry["cached_at"]))
+			candidates.add(shared.Obj(entry["plan"]), shared.Integer(entry["cached_at"]), now)
 		}
 	}
 	for _, value := range fresh {
-		add(shared.Obj(value), now)
+		candidates.add(shared.Obj(value), now, now)
 	}
-	if (saved["scope"] == nil || saved["scope"] == scope) && shared.Integer(saved["recovery_version"]) < dailyClaimCandidateRecoveryVersion {
-		// Upgrade recovery: old versions discarded delivery metadata, but a
-		// manual or scheduled verification failure identifies a prior candidate.
-		// Recover only those IDs; another account's plan alone is insufficient.
-		attempts, err := storage.Query(tx, "SELECT plan_id,MAX(ts) AS attempted_at FROM claim_log WHERE account_id=? AND ok=0 AND ts>? AND code IN ('3012','upstream_risk_blocked','F001','captcha_risk_blocked','captcha_interaction_required','captcha_verification_failed','captcha_runtime_error','captcha_timeout','captcha_expired','claim_request_failed') GROUP BY plan_id", id, cacheCutoff)
-		if err != nil {
+	if needsRecovery && (saved["scope"] == nil || saved["scope"] == scope) {
+		if err := candidates.recoverLegacy(tx, current, now); err != nil {
 			return nil, 0, err
-		}
-		if len(attempts) > 0 {
-			rows, err := storage.Query(tx, "SELECT last_balance FROM accounts WHERE last_balance IS NOT NULL")
-			if err != nil {
-				return nil, 0, err
-			}
-			catalog := map[string]shared.M{}
-			for _, row := range rows {
-				for _, value := range dailyFreePlans(shared.Arr(accountdata.BalancePayload(shared.Parse(shared.Obj(row)["last_balance"], nil))["plans"])) {
-					plan := shared.Obj(value)
-					// Only public campaign metadata; user_plan_id and account
-					// balances must never be copied to another account.
-					catalog[shared.Str(plan["plan_id"])] = shared.M{"plan_id": plan["plan_id"], "name": plan["name"], "ends_at": plan["ends_at"], "entitlements": plan["entitlements"]}
-				}
-			}
-			for _, value := range attempts {
-				attempt := shared.Obj(value)
-				planID := shared.Str(attempt["plan_id"])
-				if candidates[planID] == nil && catalog[planID] != nil {
-					add(catalog[planID], shared.Integer(attempt["attempted_at"]))
-				}
-			}
 		}
 	}
 	claimed := map[string]bool{}
-	rows, err = storage.Query(tx, "SELECT DISTINCT plan_id FROM claim_log WHERE account_id=? AND ok=1 AND (ts>=? OR ends_at>?)", id, claimCutoff, now)
-	if err != nil {
-		return nil, 0, err
-	}
-	for _, value := range rows {
-		claimed[shared.Str(shared.Obj(value)["plan_id"])] = true
-	}
-	for _, value := range shared.Arr(accountdata.BalanceData(current)["plans"]) {
-		plan := shared.Obj(value)
-		if shared.Integer(accountdata.SecondsMS(plan["ends_at"])) > now {
-			claimed[shared.Str(plan["plan_id"])] = true
+	// Fresh deliveries without an expiry still need the same ownership check.
+	if len(candidates) > 0 || len(fresh) > 0 {
+		claimCutoff := now - (24 * time.Hour).Milliseconds()
+		rows, err = storage.Query(tx, "SELECT DISTINCT plan_id FROM claim_log WHERE account_id=? AND ok=1 AND (ts>=? OR ends_at>?)", id, claimCutoff, now)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, value := range rows {
+			claimed[shared.Str(shared.Obj(value)["plan_id"])] = true
+		}
+		for _, value := range shared.Arr(accountdata.BalanceData(current)["plans"]) {
+			plan := shared.Obj(value)
+			if shared.Integer(accountdata.SecondsMS(plan["ends_at"])) > now {
+				claimed[shared.Str(plan["plan_id"])] = true
+			}
 		}
 	}
 	ids := make([]string, 0, len(candidates))
@@ -279,15 +308,13 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, int6
 		retained = append(retained, candidates[planID])
 		result = append(result, candidates[planID]["plan"])
 	}
-	checkedAt := int64(0)
-	if saved["scope"] == scope {
-		checkedAt = shared.Integer(saved["checked_at"])
-	}
 	if fresh != nil {
 		checkedAt = now
 	}
+	// Persist a completed upgrade even if it found nothing. A failed recovery
+	// rolls back, so the next read can retry it.
 	nextJSON := shared.JSON(shared.M{"scope": scope, "plans": retained, "recovery_version": dailyClaimCandidateRecoveryVersion, "checked_at": checkedAt})
-	if nextJSON != savedJSON && (fresh != nil || savedJSON != "" || len(retained) > 0) {
+	if nextJSON != savedJSON {
 		if _, err := tx.Exec(upsertSettingSQL, key, nextJSON); err != nil {
 			return nil, 0, err
 		}

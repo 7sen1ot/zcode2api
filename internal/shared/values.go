@@ -212,11 +212,13 @@ func Contains(a []any, s string) bool {
 func Lower(s any) string { return strings.ToLower(Str(s)) }
 
 func CodeIs(v any, n int) bool {
-	switch v.(type) {
-	case json.Number, float64, int, int64:
-		return Num(v) == float64(n)
+	// Providers use both JSON integers and decimal strings for business codes.
+	// Empty strings, booleans and invalid numbers must never count as zero.
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) == strconv.Itoa(n)
 	}
-	return false
+	i, ok := ExactInteger(v)
+	return ok && i == int64(n)
 }
 
 func Nullable(v any) any {

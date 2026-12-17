@@ -141,7 +141,8 @@ func (s *responseStore) remember(entry responseEntry, parent *responseHistory, i
 		history.count += parent.count
 		history.totalBytes += parent.totalBytes
 	}
-	entry.Bytes = shared.JSONSize(entry.Response) + len(entry.SessionID) + len(entry.InstructionMode)
+	// The caller counted the encoded response before attempting storage.
+	entry.Bytes += len(entry.SessionID) + len(entry.InstructionMode)
 	toolBytes := 0
 	if entry.Tools != nil {
 		entry.Bytes += shared.JSONSize(entry.ToolOptions)

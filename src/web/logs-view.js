@@ -2,6 +2,10 @@
 
 globalThis.Z2ALogs = (() => {
   const fields = ['q', 'hours', 'status', 'error_code', 'model', 'account', 'key', 'since', 'until'];
+  const statusOptions = Object.entries(Z2AUI.usageStatuses).map(([value, label]) => ({ value, label }));
+  statusOptions.push({ value: 'non_success', label: '全部异常' });
+  // Recheck rolling windows, label changes and retention even without inserts.
+  const fullRefreshInterval = 5 * PAGE_REFRESH_INTERVAL_MS;
   const defaults = () => Object.fromEntries(fields.map(name => [name, ['q', 'since', 'until'].includes(name) ? '' : 'all']));
   let filters = defaults(), logPage = 1, logSnapshot = null, logLive = true;
   let lastFullRefreshAt = 0;
@@ -41,7 +45,7 @@ globalThis.Z2ALogs = (() => {
     for (const key of fields) if (query[key] !== undefined) f[key] = String(query[key]).slice(0, key === 'q' ? 200 : 2000);
     if (!['all', '24', '168', '720'].includes(f.hours)) f.hours = 'all';
     if (f.status === 'error') f.status = 'failed';
-    if (!['all', 'success', 'busy', 'failed', 'canceled', 'non_success'].includes(f.status)) f.status = 'all';
+    if (!statusOptions.some(option => option.value === f.status)) f.status = 'all';
     filters = f;
     logPage = Math.max(1, Math.floor(Number(query.page)) || 1);
     logSnapshot = /^\d+$/.test(query.snapshot || '') && /^\d+$/.test(query.as_of || '') ? { snapshot: query.snapshot, as_of: query.as_of } : null;
@@ -49,7 +53,8 @@ globalThis.Z2ALogs = (() => {
   function canAutoRefresh(main) {
     const doc = main.ownerDocument, form = main.querySelector('#log-filters');
     if (!logLive || logPage !== 1 || doc.hidden || !form) return false;
-    if (form.contains(doc.activeElement) || main.querySelector('.mobile-log[open], .cache-detail-dialog[open]') || doc.getSelection()?.toString()) return false;
+    if (form.contains(doc.activeElement) || main.querySelector('#log-page-jump')?.contains(doc.activeElement)) return false;
+    if (main.querySelector('.mobile-log[open], .cache-detail-dialog[open]') || doc.getSelection()?.toString()) return false;
     return [...new FormData(form)].every(([name, value]) => String(value).trim() === String(filters[name] || '')) && form.checkValidity();
   }
   function refreshFailed(main) {
@@ -69,7 +74,7 @@ globalThis.Z2ALogs = (() => {
     button.lastChild.textContent = live ? '实时' : '已暂停';
   }
   function queryFor(fresh = false) {
-    const query = new URLSearchParams({ page: logPage });
+    const query = new URLSearchParams({ page: logPage, view: 'table' });
     for (const [name, value] of Object.entries(filters)) {
       if (!value || value === 'all') continue;
       if (name === 'since' || name === 'until') {
@@ -90,7 +95,7 @@ globalThis.Z2ALogs = (() => {
     const focused = active?.matches('#lf-q') ? { start: active.selectionStart, end: active.selectionEnd } : null;
     const advancedOpen = main.querySelector('#log-advanced')?.open;
     const requestedAt = Date.now();
-    const checkSnapshot = options.live && logSnapshot && requestedAt - lastFullRefreshAt < PAGE_REFRESH_INTERVAL_MS;
+    const checkSnapshot = options.live && logSnapshot && requestedAt - lastFullRefreshAt < fullRefreshInterval;
     const data = await api(checkSnapshot ? url + '&known_snapshot=' + encodeURIComponent(logSnapshot.snapshot) : url, { cache: 'no-store' });
     if (queryFor(options.live) !== url) return;
     if (options.live && (!previousPanel?.isConnected || !canAutoRefresh(main))) return;
@@ -98,14 +103,10 @@ globalThis.Z2ALogs = (() => {
     lastFullRefreshAt = requestedAt;
     logPage = data.page;
     logSnapshot = { snapshot: data.snapshot, as_of: data.as_of };
-    const fingerprint = JSON.stringify([data.items, data.total, data.pages, data.page_size, data.summary, data.filters]);
-    if (options.live && main.dataset.logFingerprint === fingerprint) { updateLiveButton(main); return; }
     const view = main.ownerDocument.defaultView, scroll = { x: view.scrollX, y: view.scrollY, tableX: main.querySelector('.log-calls')?.scrollLeft || 0 };
     const focusedID = options.live && main.contains(view.document.activeElement) ? view.document.activeElement.id : '';
-    main.dataset.logFingerprint = fingerprint;
     const f = filters, rows = data.items, choices = data.filters || {}, summary = data.summary || {};
-    const statusLabel = value => ({ success: '成功', busy: '忙碌', canceled: '已取消', failed: '失败', error: '失败' })[value] || '失败';
-    const badge = value => `<span class="badge ${value === 'success' ? 'ok' : value === 'busy' ? 'busy' : value === 'canceled' ? 'plain' : 'err'}">${statusLabel(value)}</span>`;
+    const badge = value => `<span class="badge ${value === 'success' ? 'ok' : value === 'busy' || value === 'incomplete' ? 'busy' : value === 'canceled' ? 'plain' : 'err'}">${Z2AUI.usageStatusLabel(value)}</span>`;
     const select = (name, label, options) => {
       const values = options.map(option => typeof option === 'string' ? { value: option, label: option } : option);
       if (f[name] !== 'all' && !values.some(option => option.value === f[name])) values.push({ value: f[name], label: f[name] });
@@ -113,7 +114,7 @@ globalThis.Z2ALogs = (() => {
     };
     const primary = `<label class="log-filter log-filter-search"><span>关键词</span><input type="search" id="lf-q" name="q" value="${esc(f.q)}" maxlength="200" autocomplete="off" placeholder="报错、错误码、请求 ID、账号、密钥、IP"></label>` +
       select('hours', '时间范围', [{ value: '24', label: '近 24 小时' }, { value: '168', label: '近 7 天' }, { value: '720', label: '近 30 天' }]) +
-      select('status', '调用状态', [{ value: 'success', label: '成功' }, { value: 'busy', label: '忙碌' }, { value: 'failed', label: '失败' }, { value: 'canceled', label: '已取消' }, { value: 'non_success', label: '全部异常' }]) +
+      select('status', '调用状态', statusOptions) +
       select('error_code', '错误类型 / 错误码', choices.errors || []);
     const advancedFields = ['model', 'account', 'key', 'since', 'until'];
     const selectedAdvanced = advancedFields.filter(name => f[name] && f[name] !== 'all').length;
@@ -125,18 +126,18 @@ globalThis.Z2ALogs = (() => {
     const { pages, page, total, page_size: pageSize } = data;
     const start = total ? (page - 1) * pageSize + 1 : 0, end = Math.min(page * pageSize, total);
     const pager = pages > 1 ? `<nav class="pager usage-pager" aria-label="调用记录分页"><span class="pinfo">${fmtInt(start)}–${fmtInt(end)} / ${fmtInt(total)} 条</span><button type="button" data-pg="1" aria-label="首页" ${page === 1 ? 'disabled' : ''}>«</button><button type="button" data-pg="${page - 1}" aria-label="上一页" ${page === 1 ? 'disabled' : ''}>‹</button>${Z2AUI.pageNumberButtons(page, pages, 'data-pg')}<button type="button" data-pg="${page + 1}" aria-label="下一页" ${page === pages ? 'disabled' : ''}>›</button><button type="button" data-pg="${pages}" aria-label="末页" ${page === pages ? 'disabled' : ''}>»</button><form id="log-page-jump"><input name="page" type="number" min="1" max="${pages}" value="${page}" required aria-label="跳转页码"><button class="btn" type="submit">跳转</button></form></nav>` : '';
-    const strip = `<div class="overview-strip logs-strip"><div><span>匹配调用</span><strong>${fmtInt(total)}</strong></div><div><span>成功 / 忙碌</span><strong>${fmtInt(summary.success)}<small> / ${fmtInt(summary.busy)}</small></strong></div><div><span>失败 / 已取消</span><strong>${fmtInt(summary.failed)}<small> / ${fmtInt(summary.canceled)}</small></strong></div><div><span>首 Token 时间 P50</span><strong>${summary.p50 == null ? '—' : fmtInt(summary.p50) + '<small> ms</small>'}</strong></div><div><span>Token 消耗</span><strong>${fmtInt(summary.tokens)}</strong></div></div>`;
+    const strip = `<div class="overview-strip logs-strip"><div><span>匹配调用 / 未完成</span><strong>${fmtInt(total)}<small> / ${fmtInt(summary.incomplete)}</small></strong></div><div><span>成功 / 忙碌</span><strong>${fmtInt(summary.success)}<small> / ${fmtInt(summary.busy)}</small></strong></div><div><span>失败 / 已取消</span><strong>${fmtInt(summary.failed)}<small> / ${fmtInt(summary.canceled)}</small></strong></div><div><span>首 Token 时间 P50</span><strong>${summary.p50 == null ? '—' : fmtInt(summary.p50) + '<small> ms</small>'}</strong></div><div><span>Token 消耗</span><strong>${fmtInt(summary.tokens)}</strong></div></div>`;
     const errorMessages = rows.map(errorText);
     const cacheRate = row => {
       const rate = Z2ACacheDetails.hitRate(row);
       return rate == null ? '—' : rate.toFixed(1) + '%';
     };
     const details = (row, index) => {
-      const available = row.request_id || row.trace_id || row.error_code || row.error_message || row.error_detail || ['tokens_in', 'tokens_out', 'cache_read', 'cache_write', 'ttft_ms'].some(field => row[field] != null);
+      const available = row.request_id || row.trace_id || row.error_code || row.error_message || row.error_detail || ['tokens_total', 'tokens_in', 'tokens_out', 'cache_read', 'cache_write', 'ttft_ms'].some(field => row[field] != null);
       return `<button type="button" class="cache-open" ${available ? `data-cache-detail="${index}"` : 'disabled'} aria-label="${esc('查看 ' + (row.request_id || row.model || '请求') + ' 的详情')}">详情</button>`;
     };
     const cacheCell = (row, index) => `<span class="log-cache-inline"><span class="log-cache-percent">${cacheRate(row)}</span>${details(row, index)}</span>`;
-    const tokenUsage = row => row.tokens_in == null && row.tokens_out == null ? '—' : fmtInt((row.tokens_in || 0) + (row.tokens_out || 0));
+    const tokenUsage = row => fmtInt(Z2AUI.usageTokens(row.tokens_total, row.tokens_in, row.tokens_out));
     const table = `<div class="tablecard log-table log-desktop log-calls"><table><colgroup><col span="9"><col class="log-col-error"></colgroup><thead><tr><th>时间</th><th>密钥</th><th>账号</th><th>模型</th><th>状态</th><th>尝试</th><th>首 Token <small>ms</small></th><th>Token 用量</th><th>缓存命中率</th><th>报错内容</th></tr></thead><tbody>${rows.map((row, index) => `<tr><td class="mono">${fmtTime(row.ts)}</td><td>${clipped(row.key_name || row.key_id || '—')}</td><td>${clipped(row.account_label || row.account_id || '—')}</td><td>${clipped(row.model || '—')}</td><td>${badge(row.status)}</td><td>${fmtInt(row.attempt_count)}</td><td>${fmtInt(row.ttft_ms)}</td><td>${tokenUsage(row)}</td><td>${cacheCell(row, index)}</td><td>${clipped(errorMessages[index], 'log-error-message')}</td></tr>`).join('')}</tbody></table></div>` +
       `<div class="log-mobile log-calls-mobile">${rows.map((row, index) => `<details class="mobile-log"><summary><span class="mobile-log-heading"><strong>${esc(row.model || '未知模型')}</strong>${badge(row.status)}</span><span class="mobile-log-time">${fmtCompactTime(row.ts)}${icon('chevron-right', 14)}</span>${errorMessages[index] !== '—' ? `<span class="mobile-log-error">${esc(errorMessages[index])}</span>` : ''}</summary><dl><div><dt>账号</dt><dd>${esc(row.account_label || row.account_id || '—')}</dd></div><div><dt>密钥</dt><dd>${esc(row.key_name || row.key_id || '—')}</dd></div><div><dt>尝试次数</dt><dd>${fmtInt(row.attempt_count)}</dd></div><div><dt>首 Token 时间</dt><dd>${row.ttft_ms == null ? '—' : fmtInt(row.ttft_ms) + ' ms'}</dd></div><div><dt>Token 用量</dt><dd>${tokenUsage(row)}</dd></div><div><dt>缓存命中率</dt><dd>${cacheCell(row, index)}</dd></div><div><dt>请求 ID</dt><dd>${esc(row.request_id)}</dd></div><div><dt>追踪 ID</dt><dd>${esc(row.trace_id || '—')}</dd></div></dl></details>`).join('')}</div>`;
     main.innerHTML = `${pagehead('请求日志', `<button type="button" class="btn log-live" id="log-live" aria-label="实时刷新" aria-pressed="true"><span>实时</span></button><button class="btn" id="log-refresh">${icon('refresh', 14)}刷新</button>`)}<div id="log-panel">${form}${strip}${rows.length ? table : '<div class="empty">暂无匹配记录</div>'}${pager}</div>`;

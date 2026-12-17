@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 
-	accountdata "zcode2api/internal/account"
 	"zcode2api/internal/fault"
 	"zcode2api/internal/shared"
 	"zcode2api/internal/storage"
@@ -101,16 +100,18 @@ func (a *App) deleteAccount(ctx context.Context, id string) error {
 		// Keep the worker's concurrency slot until it exits, but stop rescheduling.
 		a.polling[id] = false
 	}
-	jar := a.jars[id]
-	delete(a.jars, id)
 	delete(a.states, id)
 	a.sticky.forgetAccount(id)
 	delete(a.profiles, id)
 	delete(a.reauth, id)
-	a.notifyAvailableLocked()
+	a.notifyAvailable()
 	a.mu.Unlock()
 	a.scheduleMu.Unlock()
 
+	a.jarsMu.Lock()
+	jar := a.jars[id]
+	delete(a.jars, id)
+	a.jarsMu.Unlock()
 	if jar != nil {
 		jar.mu.Lock()
 		jar.path, jar.cookies = "", nil
@@ -135,10 +136,20 @@ func (a *App) persistAccountFields(id string, fields shared.M) error {
 		a.log.Printf("database write: %v", err)
 		return &fault.Failure{Status: http.StatusServiceUnavailable, Kind: "storage", Code: "database_write_failed", Message: "暂时无法保存账号信息，请稍后重试", LocalOnly: true, Retryable: true}
 	}
-	if result != nil {
+	// A remark, timestamp or diagnostic does not change scheduling eligibility.
+	if result != nil && affectsScheduling(fields) {
 		a.notifyAvailable()
 	}
 	return nil
+}
+
+func affectsScheduling(fields shared.M) bool {
+	for _, key := range []string{"status", "group_id", "enc_tokens", "device_mid", "proxy_url", "capabilities", "last_balance", "card_expires_at"} {
+		if _, ok := fields[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) updateAccount(id string, m shared.M) error {
@@ -250,13 +261,25 @@ func (a *App) currentAccountCredential(ctx context.Context, id string, requireAc
 }
 
 func (a *App) decodeInferenceJWT(stored string) (string, *fault.Failure) {
+	value, failure := storedInferenceJWT(stored)
+	if failure != nil {
+		return "", failure
+	}
+	return a.decryptInferenceJWT(value)
+}
+
+func storedInferenceJWT(stored string) (string, *fault.Failure) {
 	var credentials struct {
 		JWT string `json:"zcode_jwt"`
 	}
 	if err := json.Unmarshal([]byte(stored), &credentials); err != nil {
 		return "", &fault.Failure{Kind: "account_unavailable", Code: "account_credential_invalid", Message: "本地推理凭据格式无效", LocalOnly: true}
 	}
-	token, err := accountdata.Decrypt(credentials.JWT, a.secret)
+	return credentials.JWT, nil
+}
+
+func (a *App) decryptInferenceJWT(value string) (string, *fault.Failure) {
+	token, err := a.credentials.Decrypt(value)
 	if err != nil {
 		return "", &fault.Failure{Kind: "account_unavailable", Code: "account_credential_invalid", Message: "无法解密本地推理凭据", LocalOnly: true}
 	}
@@ -278,14 +301,14 @@ func (a *App) accountTokens(r shared.M, keys ...string) map[string]string {
 	return a.decryptAccountTokens(encryptedAccountTokens(r), keys...)
 }
 
-// With no keys, read all available credentials for callers such as account transfer.
+// With no keys, read all available credentials.
 func (a *App) decryptAccountTokens(encrypted shared.M, keys ...string) map[string]string {
 	out := map[string]string{}
 	for k, v := range encrypted {
 		if len(keys) > 0 && !slices.Contains(keys, k) {
 			continue
 		}
-		s, e := accountdata.Decrypt(shared.Str(v), a.secret)
+		s, e := a.credentials.Decrypt(shared.Str(v))
 		if e == nil {
 			out[k] = s
 		}
@@ -320,21 +343,29 @@ func (a *App) insertAccount(fields, tokens shared.M) (shared.M, error) {
 func (a *App) insertAccountRow(db *sql.Tx, version string, fields shared.M, tokens map[string]string) (string, error) {
 	enc := map[string]string{}
 	for key, value := range tokens {
-		ciphertext, err := accountdata.Encrypt(value, a.secret)
+		ciphertext, err := a.credentials.Encrypt(value)
 		if err != nil {
 			return "", err
 		}
 		enc[key] = ciphertext
 	}
+	family := shared.Str(shared.Fallback(fields["family"], "bigmodel"))
 	group, explicit := fields["group_id"]
 	if !explicit {
-		id, err := defaultAccountGroup(context.Background(), db, shared.Str(shared.Fallback(fields["family"], "bigmodel")))
+		id, err := defaultAccountGroup(context.Background(), db, family)
 		if err != nil {
 			return "", err
 		}
 		group = shared.Nullable(id)
 	}
+	device := shared.Str(fields["device_mid"])
+	if device == "" {
+		device = shared.UUID()
+	}
 	id := "acc_" + shared.Random(8)
-	_, err := db.Exec("INSERT INTO accounts(id,label,family,customer_id,group_id,status,enc_tokens,device_mid,app_version,web_cookie_expires_at,business_token_expires_at,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", id, shared.Fallback(fields["label"], "账号"), shared.Fallback(fields["family"], "bigmodel"), fields["customer_id"], group, shared.Fallback(fields["status"], "unverified"), shared.JSON(enc), shared.Fallback(fields["device_mid"], shared.UUID()), version, fields["web_cookie_expires_at"], fields["business_token_expires_at"], shared.Fallback(fields["source"], "local"), shared.NowMS())
+	_, err := db.Exec("INSERT INTO accounts(id,label,family,customer_id,group_id,status,enc_tokens,device_mid,app_version,web_cookie_expires_at,business_token_expires_at,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		id, shared.Fallback(fields["label"], "账号"), family, fields["customer_id"], group,
+		shared.Fallback(fields["status"], "unverified"), shared.JSON(enc), device, version,
+		fields["web_cookie_expires_at"], fields["business_token_expires_at"], shared.Fallback(fields["source"], "local"), shared.NowMS())
 	return id, err
 }

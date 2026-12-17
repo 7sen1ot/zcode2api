@@ -63,7 +63,7 @@ var failureCodeMessages = map[string]string{
 	"upstream_missing_stop_reason":               "上游结束响应时缺少有效的 stop_reason",
 	"invalid_tool_call":                          "上游工具调用的 ID 或名称无效",
 	"invalid_tool_input":                         "上游工具调用的参数无效",
-	"upstream_invalid_content_type":              "上游未返回 SSE 响应",
+	"upstream_invalid_content_type":              "上游未返回有效的 SSE 或消息响应",
 	"upstream_invalid_sse_json":                  "上游返回的 SSE 数据格式无效",
 	"upstream_empty_response":                    "上游结束响应，但未返回任何内容",
 	"upstream_content_refusal":                   "上游拒绝生成内容",

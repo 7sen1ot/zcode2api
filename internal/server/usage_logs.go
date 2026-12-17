@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -13,11 +14,14 @@ import (
 
 const (
 	// Older rows only stored input and output. New rows also preserve explicit provider totals.
-	summedUsageTokens  = "COALESCE(SUM(COALESCE(tokens_total,COALESCE(tokens_in,0)+COALESCE(tokens_out,0))),0)"
-	logPageSize        = 20
-	usageLogTable      = "usage_log u"
-	usageLogWithLabels = usageLogTable + " LEFT JOIN keys k ON k.id=u.key_id LEFT JOIN accounts a ON a.id=u.account_id"
-	usageLogColumns    = "u.*,k.name key_name,a.label account_label"
+	summedUsageTokens    = "COALESCE(SUM(COALESCE(tokens_total,COALESCE(tokens_in,0)+COALESCE(tokens_out,0))),0)"
+	logPageSize          = 20
+	usageLogTable        = "usage_log u"
+	usageLogWithLabels   = usageLogTable + " LEFT JOIN keys k ON k.id=u.key_id LEFT JOIN accounts a ON a.id=u.account_id"
+	usageLogColumns      = "u.*,k.name key_name,a.label account_label"
+	usageLogTableColumns = `u.request_id,u.ts,u.key_id,u.account_id,u.model,u.status,u.attempt_count,
+		u.error_code,u.error_message,u.error_detail,u.trace_id,u.ttft_ms,
+		u.tokens_in,u.tokens_out,u.tokens_total,u.cache_read,u.cache_write,k.name key_name,a.label account_label`
 	// Historical unclassified failures belong to the same filter and summary.
 	failedLogStatus = "COALESCE(u.status,'') NOT IN ('success','busy','canceled','incomplete')"
 	// The error selector also includes successful requests with a warning code.
@@ -67,11 +71,14 @@ func (a *App) pruneUsageLogs() {
 func publicUsageLogs(rows []any) []any {
 	for _, v := range rows {
 		m := shared.Obj(v)
-		m["timings"] = shared.Parse(m["timings"], nil)
-		m["attempt_usage"] = shared.Parse(m["attempt_usage"], nil)
-		m["error_detail"] = shared.Parse(m["error_detail"], nil)
+		for _, field := range []string{"timings", "attempt_usage", "error_detail"} {
+			if encoded := m[field]; encoded != nil {
+				m[field] = shared.Parse(encoded, nil)
+			}
+		}
 		if m["status"] == "success" && shared.Str(m["error_code"]) == "" && shared.Str(m["error_message"]) == "" &&
-			m["ttft_ms"] != nil && m["tokens_in"] != nil && m["tokens_out"] != nil && shared.Num(m["tokens_in"]) == 0 && shared.Num(m["tokens_out"]) == 0 {
+			m["ttft_ms"] != nil && m["tokens_in"] != nil && m["tokens_out"] != nil &&
+			shared.Num(m["tokens_in"]) == 0 && shared.Num(m["tokens_out"]) == 0 && shared.Num(m["tokens_total"]) == 0 {
 			m["error_message"] = "已收到内容，但日志记录的 Token 用量为 0"
 		}
 		if shared.Str(m["error_message"]) != "" || shared.Str(m["error_code"]) != "" {
@@ -122,8 +129,8 @@ func (s logSelection) where() string {
 	return " WHERE " + strings.Join(s.conditions, " AND ")
 }
 
-func logInteger(r *http.Request, name string, fallback int64) (int64, error) {
-	raw := r.URL.Query().Get(name)
+func logInteger(q url.Values, name string, fallback int64) (int64, error) {
+	raw := q.Get(name)
 	if raw == "" {
 		return fallback, nil
 	}
@@ -159,27 +166,26 @@ func logChoice(rows []any, value, label string) []any {
 
 func (a *App) pagedUsageLogs(r *http.Request) (any, int, error) {
 	ctx := r.Context()
-	readRows := func(q string, args ...any) []any { return a.rowsContext(ctx, q, args...) }
 	q := r.URL.Query()
 	bad := func(err error) (any, int, error) { return adminError(400, err.Error()) }
-	snapshot, err := logInteger(r, "snapshot", 0)
+	snapshot, err := logInteger(q, "snapshot", 0)
 	if err != nil {
 		return bad(err)
 	}
 	if q.Get("snapshot") == "" {
 		if err := a.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM usage_log").Scan(&snapshot); err != nil {
-			return nil, 0, err
+			return nil, 0, a.databaseReadError(ctx, err)
 		}
 	}
-	asOf, err := logInteger(r, "as_of", shared.NowMS())
+	asOf, err := logInteger(q, "as_of", shared.NowMS())
 	if err != nil {
 		return bad(err)
 	}
-	since, err := logInteger(r, "since", 0)
+	since, err := logInteger(q, "since", 0)
 	if err != nil {
 		return bad(err)
 	}
-	until, err := logInteger(r, "until", 0)
+	until, err := logInteger(q, "until", 0)
 	if err != nil {
 		return bad(err)
 	}
@@ -223,11 +229,11 @@ func (a *App) pagedUsageLogs(r *http.Request) (any, int, error) {
 	if len([]rune(term)) > 200 {
 		return bad(fmt.Errorf("搜索内容最多 200 个字符"))
 	}
-	page, err := logInteger(r, "page", 1)
+	page, err := logInteger(q, "page", 1)
 	if err != nil {
 		return bad(err)
 	}
-	knownSnapshot, err := logInteger(r, "known_snapshot", -1)
+	knownSnapshot, err := logInteger(q, "known_snapshot", -1)
 	if err != nil {
 		return bad(err)
 	}
@@ -236,13 +242,24 @@ func (a *App) pagedUsageLogs(r *http.Request) (any, int, error) {
 	if page == 1 && q.Get("snapshot") == "" && knownSnapshot == snapshot {
 		return shared.M{"unchanged": true}, 200, nil
 	}
-	choices := shared.M{
-		"models":   logChoice(readRows("SELECT DISTINCT model FROM usage_log WHERE id<=? AND model<>'' ORDER BY model", snapshot), "model", "model"),
-		"accounts": logChoice(readRows("SELECT u.account_id,a.label FROM (SELECT DISTINCT account_id FROM usage_log WHERE id<=?) u LEFT JOIN accounts a ON a.id=u.account_id ORDER BY COALESCE(a.label,u.account_id)", snapshot), "account_id", "label"),
-		"keys":     logChoice(readRows("SELECT u.key_id,k.name FROM (SELECT DISTINCT key_id FROM usage_log WHERE id<=?) u LEFT JOIN keys k ON k.id=u.key_id ORDER BY COALESCE(k.name,u.key_id)", snapshot), "key_id", "name"),
+	choices := shared.M{}
+	for _, filter := range []struct{ name, value, label, query string }{
+		{"models", "model", "model", "SELECT DISTINCT model FROM usage_log WHERE id<=? AND model<>'' ORDER BY model"},
+		{"accounts", "account_id", "label", "SELECT u.account_id,a.label FROM (SELECT DISTINCT account_id FROM usage_log WHERE id<=?) u LEFT JOIN accounts a ON a.id=u.account_id ORDER BY COALESCE(a.label,u.account_id)"},
+		{"keys", "key_id", "name", "SELECT u.key_id,k.name FROM (SELECT DISTINCT key_id FROM usage_log WHERE id<=?) u LEFT JOIN keys k ON k.id=u.key_id ORDER BY COALESCE(k.name,u.key_id)"},
+	} {
+		rows, err := a.queryRows(ctx, filter.query, snapshot)
+		if err != nil {
+			return nil, 0, err
+		}
+		choices[filter.name] = logChoice(rows, filter.value, filter.label)
+	}
+	errorRows, err := a.queryRows(ctx, "SELECT COALESCE(error_code,'') code,error_message message,error_detail FROM usage_log WHERE id IN (SELECT MAX(u.id) FROM "+usageLogTable+" WHERE u.id<=? AND "+nonSuccessLogCondition+" GROUP BY COALESCE(u.error_code,'')) ORDER BY code", snapshot)
+	if err != nil {
+		return nil, 0, err
 	}
 	errors := []any{}
-	for _, v := range readRows("SELECT COALESCE(error_code,'') code,error_message message,error_detail FROM usage_log WHERE id IN (SELECT MAX(u.id) FROM "+usageLogTable+" WHERE u.id<=? AND "+nonSuccessLogCondition+" GROUP BY COALESCE(u.error_code,'')) ORDER BY code", snapshot) {
+	for _, v := range errorRows {
 		r := shared.Obj(v)
 		code := shared.Str(r["code"])
 		label := fault.ConciseFailureMessage(fault.LoggedFailure(code, shared.Str(r["message"]), r["error_detail"]))
@@ -282,19 +299,29 @@ func (a *App) pagedUsageLogs(r *http.Request) (any, int, error) {
 		COALESCE(SUM(u.status='canceled'),0) canceled,
 		COALESCE(SUM(u.status='incomplete'),0) incomplete,
 		COALESCE(SUM(` + failedLogStatus + `),0) failed,` + summedUsageTokens + " tokens,COUNT(u.ttft_ms) ttft_count"
-	summary := firstRow(readRows("SELECT "+aggregate+" FROM "+summaryFrom+where, s.args...))
+	summary, err := a.queryRow(ctx, "SELECT "+aggregate+" FROM "+summaryFrom+where, s.args...)
+	if err != nil {
+		return nil, 0, err
+	}
 	total := shared.Integer(summary["total"])
 	pages := max(int64(1), (total+logPageSize-1)/logPageSize)
 	page = min(max(int64(1), page), pages)
 	args := append(append([]any{}, s.args...), logPageSize, (page-1)*logPageSize)
-	items := readRows("SELECT "+usageLogColumns+" FROM "+usageLogWithLabels+where+" ORDER BY u.ts DESC,u.id DESC LIMIT ? OFFSET ?", args...)
-	if items == nil {
-		items = []any{}
+	columns := usageLogColumns
+	if q.Get("view") == "table" {
+		columns = usageLogTableColumns
 	}
-	items = publicUsageLogs(items)
+	items, err := a.queryRows(ctx, "SELECT "+columns+" FROM "+usageLogWithLabels+where+" ORDER BY u.ts DESC,u.id DESC LIMIT ? OFFSET ?", args...)
+	if err != nil {
+		return nil, 0, err
+	}
 	if n := shared.Integer(summary["ttft_count"]); n > 0 {
 		args := append(append([]any{}, s.args...), n/2)
-		summary["p50"] = firstRow(readRows("SELECT u.ttft_ms value FROM "+summaryFrom+where+" AND u.ttft_ms IS NOT NULL ORDER BY u.ttft_ms LIMIT 1 OFFSET ?", args...))["value"]
+		median, err := a.queryRow(ctx, "SELECT u.ttft_ms value FROM "+summaryFrom+where+" AND u.ttft_ms IS NOT NULL ORDER BY u.ttft_ms LIMIT 1 OFFSET ?", args...)
+		if err != nil {
+			return nil, 0, err
+		}
+		summary["p50"] = median["value"]
 	}
-	return shared.M{"items": items, "total": total, "page": page, "pages": pages, "page_size": logPageSize, "snapshot": snapshot, "as_of": asOf, "summary": summary, "filters": choices}, 200, nil
+	return shared.M{"items": publicUsageLogs(items), "total": total, "page": page, "pages": pages, "page_size": logPageSize, "snapshot": snapshot, "as_of": asOf, "summary": summary, "filters": choices}, 200, nil
 }

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"maps"
+	"reflect"
 	"strings"
 
 	settings "zcode2api/internal/config"
@@ -26,20 +28,24 @@ func (a *App) loadConfigOverrides() error {
 	}
 	saved := shared.Obj(values["config_overrides"])
 	legacy, hasLegacy := values["retry"]
-	migrateBalancePoll := !shared.Truth(values["balance_poll_30s_migrated"])
-	cfg, clean := settings.ResolveStartupConfig(a.cfg, saved, shared.Obj(legacy), migrateBalancePoll)
-	if encoded := shared.JSON(clean); encoded != shared.JSON(saved) {
-		if _, err := tx.Exec(upsertSettingSQL, "config_overrides", encoded); err != nil {
+	cfg, clean := settings.ResolveStartupConfig(a.cfg, saved, shared.Obj(legacy))
+	if !shared.Truth(values["balance_poll_30s_migrated"]) {
+		// Preserve the one-time upgrade of the old five-second default. After
+		// this transaction an explicit five-second setting remains untouched.
+		if shared.Num(cfg["poll_interval_sec"]) == 5 {
+			cfg["poll_interval_sec"], clean["poll_interval_sec"] = settings.DefaultBalancePollInterval, settings.DefaultBalancePollInterval
+		}
+		if _, err := tx.Exec(upsertSettingSQL, "balance_poll_30s_migrated", "true"); err != nil {
+			return err
+		}
+	}
+	if !reflect.DeepEqual(clean, saved) {
+		if _, err := tx.Exec(upsertSettingSQL, "config_overrides", shared.JSON(clean)); err != nil {
 			return err
 		}
 	}
 	if hasLegacy {
 		if _, err := tx.Exec("DELETE FROM settings WHERE k='retry'"); err != nil {
-			return err
-		}
-	}
-	if migrateBalancePoll {
-		if _, err := tx.Exec(upsertSettingSQL, "balance_poll_30s_migrated", "true"); err != nil {
 			return err
 		}
 	}
@@ -50,31 +56,30 @@ func (a *App) loadConfigOverrides() error {
 	return nil
 }
 
-func (a *App) config(keys ...string) shared.M {
+// Settings are published by replacement. Callers editing a draft must copy
+// the branch they intend to change.
+func (a *App) config() shared.M {
 	a.configMu.RLock()
 	defer a.configMu.RUnlock()
-	if len(keys) == 0 {
-		return shared.Clone(a.cfg)
-	}
-	out := make(shared.M, len(keys))
-	for _, key := range keys {
-		out[key] = shared.CloneValue(a.cfg[key])
-	}
-	return out
+	return a.cfg
 }
 
 func (a *App) zcodeVersion() string {
 	return shared.Str(a.configValue("zcode_app_version"))
 }
 
-func (a *App) configValue(path ...string) any {
+func (a *App) balanceConfigVersion() uint64 {
 	a.configMu.RLock()
 	defer a.configMu.RUnlock()
-	var value any = a.cfg
+	return a.balanceVersion
+}
+
+func (a *App) configValue(path ...string) any {
+	var value any = a.config()
 	for _, key := range path {
 		value = shared.Obj(value)[key]
 	}
-	return shared.CloneValue(value)
+	return value
 }
 
 func (a *App) publicSettings() (any, int, error) {
@@ -85,6 +90,18 @@ func (a *App) publicSettings() (any, int, error) {
 	out["inference_driver"] = settings.InferenceDriver
 	out["zcode_fingerprint_version"] = wire.ZCodeVersion()
 	return out, 200, nil
+}
+
+// Flat option sets contain integer limits from defaults, files and API edits.
+// Different Go number types must not restart a running proxy or browser.
+func sameOptions(left, right shared.M) bool {
+	return maps.EqualFunc(left, right, func(a, b any) bool {
+		if n, ok := shared.ExactInteger(a); ok {
+			m, ok := shared.ExactInteger(b)
+			return ok && n == m
+		}
+		return reflect.DeepEqual(a, b)
+	})
 }
 
 func (a *App) saveSettings(b shared.M) (any, int, error) {
@@ -98,17 +115,29 @@ func (a *App) saveSettings(b shared.M) (any, int, error) {
 		a.configMu.Unlock()
 		return adminError(400, err.Error())
 	}
-	proxyChanged := shared.JSON(next["outbound_proxy"]) != shared.JSON(a.cfg["outbound_proxy"])
-	captchaChanged := proxyChanged || next["zcode_app_version"] != a.cfg["zcode_app_version"] || shared.JSON(shared.Obj(next["http"])["captcha"]) != shared.JSON(shared.Obj(a.cfg["http"])["captcha"])
-	claimScheduleChanged := shared.JSON(next["daily_claim_time"]) != shared.JSON(a.cfg["daily_claim_time"]) || shared.JSON(next["daily_claim_enabled"]) != shared.JSON(a.cfg["daily_claim_enabled"])
+	proxyOptions := shared.Obj(next["outbound_proxy"])
+	proxyChanged := b["outbound_proxy"] != nil && !sameOptions(proxyOptions, shared.Obj(a.cfg["outbound_proxy"]))
+	balanceChanged := proxyChanged || next["zcode_app_version"] != a.cfg["zcode_app_version"]
+	captchaChanged := balanceChanged || shared.Obj(b["http"])["captcha"] != nil &&
+		!sameOptions(shared.Obj(shared.Obj(next["http"])["captcha"]), shared.Obj(shared.Obj(a.cfg["http"])["captcha"]))
+	claimScheduleChanged := next["daily_claim_time"] != a.cfg["daily_claim_time"] || next["daily_claim_enabled"] != a.cfg["daily_claim_enabled"]
 	logRetentionChanged := shared.Integer(next["usage_log_retention_days"]) != shared.Integer(a.cfg["usage_log_retention_days"])
 	if e := a.setSetting("config_overrides", over); e != nil {
 		a.configMu.Unlock()
 		return ok, 200, e
 	}
 	a.cfg, a.overrides = next, over
+	if balanceChanged {
+		a.balanceVersion++
+	}
+	var retired *managedProxyRuntime
+	if proxyChanged {
+		retired = a.configureProxy(proxyOptions, nil)
+	}
 	a.configMu.Unlock()
-	a.notifyAvailable()
+	if b["retry"] != nil || b["aliases"] != nil || balanceChanged {
+		a.notifyAvailable()
+	}
 	if b["poll_concurrency"] != nil {
 		shared.Wake(a.pollWake)
 	}
@@ -116,7 +145,11 @@ func (a *App) saveSettings(b shared.M) (any, int, error) {
 		a.resetCaptchaCache()
 	}
 	if proxyChanged {
-		a.resetOutboundProxies()
+		if retired != nil {
+			retired.stop()
+		}
+		a.forgetProxyClients(nil)
+		shared.Wake(a.proxyHealthReschedule)
 	}
 	if claimScheduleChanged || captchaChanged {
 		a.rescheduleClaims()

@@ -139,7 +139,7 @@ function enhanceSelects(root) {
         event.preventDefault();
         if (panel.hidden) { open(); return; }
         const indices = enabled(), current = indices.indexOf(active);
-        active = event.key === 'Home' ? indices[0] : event.key === 'End' ? indices.at(-1) : indices[Math.max(0, Math.min(indices.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))];
+        active = event.key === 'Home' ? indices[0] : event.key === 'End' ? indices[indices.length - 1] : indices[Math.max(0, Math.min(indices.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))];
         paint(); return;
       }
       if ((event.key === 'Enter' || (!editing && event.key === ' ')) && !panel.hidden) { event.preventDefault(); choose(active); return; }

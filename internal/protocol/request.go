@@ -33,35 +33,48 @@ func blocks(v any) ([]any, error) {
 	if !ok {
 		return nil, fault.Invalid("消息 content 必须为字符串或内容块数组")
 	}
-	out := []any{}
-	for _, v := range list {
+	var out []any
+	for i, v := range list {
 		c := shared.Obj(v)
+		var converted shared.M
 		switch shared.Str(c["type"]) {
 		case "text", "image", "document", "tool_use", "tool_result", "thinking", "redacted_thinking":
-			// Native blocks are read-only throughout request preparation.
-			out = append(out, c)
+			continue
 		case "input_text", "output_text":
-			out = append(out, shared.M{"type": "text", "text": c["text"]})
+			converted = shared.M{"type": "text", "text": c["text"]}
 		case "image_url", "input_image":
-			u := shared.Str(c["image_url"])
-			if m, ok := c["image_url"].(map[string]any); ok {
-				u = shared.Str(m["url"])
+			// Chat wraps the URL in an object. Unwrap before formatting a
+			// potentially large inline image.
+			image := c["image_url"]
+			if m, ok := image.(shared.M); ok {
+				image = m["url"]
 			}
+			u := shared.Str(image)
 			if u == "" {
 				return nil, fault.Invalid("图片缺少 image_url")
 			}
-			source := shared.M{"type": "url", "url": u}
-			if strings.HasPrefix(u, "data:") {
-				p := strings.SplitN(strings.TrimPrefix(u, "data:"), ";base64,", 2)
-				if len(p) != 2 {
+			var source shared.M
+			if data, inline := strings.CutPrefix(u, "data:"); inline {
+				mediaType, payload, ok := strings.Cut(data, ";base64,")
+				if !ok {
 					return nil, fault.Invalid("图片 data URL 无效")
 				}
-				source = shared.M{"type": "base64", "media_type": p[0], "data": p[1]}
+				source = shared.M{"type": "base64", "media_type": mediaType, "data": payload}
+			} else {
+				source = shared.M{"type": "url", "url": u}
 			}
-			out = append(out, shared.M{"type": "image", "source": source})
+			converted = shared.M{"type": "image", "source": source}
 		default:
 			return nil, fault.Invalid("当前 HTTP 协议转换不支持内容块 " + shared.Str(c["type"]))
 		}
+		if out == nil {
+			out = slices.Clone(list)
+		}
+		out[i] = converted
+	}
+	if out == nil {
+		// Appending tool calls or merging turns must not write into saved history.
+		return slices.Clip(list), nil
 	}
 	return out, nil
 }
@@ -83,7 +96,8 @@ func toolResultMessage(id, content any) (shared.M, error) {
 
 // Anthropic requires tool results before text in the user turn following tool_use.
 func conversationMessages(messages []any) []any {
-	out := []any{}
+	// ChatMessages and ResponseMessages own this slice and its message wrappers.
+	out := messages[:0]
 	for _, value := range messages {
 		m := shared.Obj(value)
 		if len(out) > 0 && shared.Obj(out[len(out)-1])["role"] == m["role"] {
@@ -93,6 +107,7 @@ func conversationMessages(messages []any) []any {
 			out = append(out, m)
 		}
 	}
+	clear(messages[len(out):])
 	for _, value := range out {
 		m := shared.Obj(value)
 		if m["role"] != "user" {
@@ -470,8 +485,8 @@ func BuildRequest(purpose RequestPurpose, body shared.M, protocol, model, level 
 		parallel := body["parallel_tool_calls"]
 		if choice != nil || parallel != nil {
 			c := shared.M{}
-			switch shared.Str(choice) {
-			case "", "auto":
+			switch choice {
+			case nil, "", "auto":
 				c["type"] = "auto"
 			case "none":
 				c["type"] = "none"
@@ -490,7 +505,7 @@ func BuildRequest(purpose RequestPurpose, body shared.M, protocol, model, level 
 				if kind != "function" && kind != "custom" {
 					return nil, fault.Invalid("无法转换 tool_choice")
 				}
-				name, e := catalog.choiceName(m)
+				name, e := catalog.choiceName(kind, m)
 				if e != nil {
 					return nil, e
 				}

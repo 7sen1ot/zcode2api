@@ -32,14 +32,14 @@ async function mountSettingsUpdate(main, mirrorChanged) {
   const summary = $('#update-summary', main);
   const message = $('#update-message', panel), progress = $('#update-progress', panel);
   const session = TOKEN;
-  let info, requesting = false, timer, reconnecting = false, stopped = false, reconnectSince = 0;
-  const active = () => !stopped && panel.isConnected && TOKEN === session;
+  let info, requesting = false, timer, reconnectSince = 0;
+  const active = () => panel.isConnected && TOKEN === session;
   const pendingKey = 'z2a_update_pending';
   const remember = version => { try { sessionStorage.setItem(pendingKey, JSON.stringify({ version, started_at: Date.now() })); } catch {} };
   const forget = () => { try { sessionStorage.removeItem(pendingKey); } catch {} };
   const setMessage = (text, error = false) => { message.textContent = text; message.classList.toggle('error', error); };
   const request = (path, body, timeout = 8000) => api(path, {
-    token: session, reauthenticate: false, method: body === undefined ? 'GET' : 'POST', body, signal: AbortSignal.timeout(timeout),
+    token: session, reauthenticate: !info?.busy, method: body === undefined ? 'GET' : 'POST', body, timeout,
   });
   function paint() {
     if (!active()) return;
@@ -80,7 +80,7 @@ async function mountSettingsUpdate(main, mirrorChanged) {
     $('#update-notes', panel).hidden = !info?.latest_version || (!hasNotes && link.hidden);
     $('#update-notes-body', panel).hidden = !hasNotes;
     $('#update-notes-content', panel).textContent = notes;
-    if (reconnecting) setMessage('服务重启中，正在重连…');
+    if (reconnectSince) setMessage('服务重启中，正在重连…');
     else if (source && !busy) {
       const messages = { current: '本地提交与远端一致', behind: '远端有新提交，可手动更新', ahead: '本地提交领先远端', diverged: '本地与远端已分叉，请手动核对' };
       setMessage(messages[source.relation] || (source.local_commit ? '提交不同，请手动核对来源和历史' : '当前构建缺少本地提交信息，无法判断是否有更新'));
@@ -93,47 +93,41 @@ async function mountSettingsUpdate(main, mirrorChanged) {
     else if (info?.latest_version && !available) setMessage('已是最新发行版本');
     else setMessage('');
   }
-  function queue() {
+  function queue(next = poll) {
     clearTimeout(timer);
-    if (active()) timer = setTimeout(poll, 1500);
+    if (active()) timer = setTimeout(next, 1500);
   }
-  async function recoverConnection() {
+  function reconnect(next) {
     if (!active()) return;
-    reconnecting = true; paint();
     if (!reconnectSince) reconnectSince = Date.now();
     if (Date.now() - reconnectSince > 5 * 60000) {
       setMessage('服务连接尚未恢复，请稍后刷新页面或检查服务器状态。', true);
       return;
     }
-    try {
-      const response = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
-      const health = await response.json();
-      if (response.ok && health.ok) {
-        stopped = true; clearTimeout(timer);
-        showLogin();
-        toast('请重新登录', 'ok');
-        return;
-      }
-    } catch {}
-    if (active()) timer = setTimeout(recoverConnection, 1500);
+    paint(); queue(next);
+  }
+  // Only a 401 during a restart needs a health check before showing login.
+  async function recoverConnection() {
+    if (!active()) return;
+    const health = await api('/healthz', { token: '', reauthenticate: false, cache: 'no-store', timeout: 4000 }).catch(() => null);
+    if (!active()) return;
+    if (!health?.ok) { reconnect(recoverConnection); return; }
+    if (expireAdminSession(session)) toast('请重新登录', 'ok');
   }
   async function poll() {
     if (!active()) return;
     try {
       info = await request('/api/settings/update');
-      reconnecting = false; paint();
+      if (!active()) return;
+      reconnectSince = 0; paint();
       if (info.busy) queue();
       else if (['completed', 'rolled_back', 'error'].includes(info.state?.phase)) forget();
     } catch (error) {
       if (!active()) return;
-      if (error.status === 401) {
-        if (info?.busy) { void recoverConnection(); return; }
-        stopped = true; showLogin(); return;
-      }
-      if (info?.busy && ['applying', 'restarting'].includes(info.state?.phase)) {
-        if (!reconnectSince) reconnectSince = Date.now();
-        if (Date.now() - reconnectSince > 5 * 60000) { setMessage('服务连接尚未恢复，请稍后刷新页面或检查服务器状态。', true); return; }
-        reconnecting = true; paint(); queue();
+      if (error.status === 401 && info?.busy) {
+        reconnect(recoverConnection);
+      } else if (info?.busy && ['applying', 'restarting'].includes(info.state?.phase)) {
+        reconnect(poll);
       } else { setMessage('无法读取更新状态：' + error.message, true); if (info?.busy) queue(); }
     }
   }
@@ -141,10 +135,11 @@ async function mountSettingsUpdate(main, mirrorChanged) {
     if (requesting || info?.busy || !info?.can_check) return;
     if (!info.source_check && mirrorChanged()) { setMessage('请先保存 GitHub 镜像设置，再检查更新。', true); return; }
     requesting = true; paint(); setMessage(info.source_check ? '正在检查远端提交…' : '正在检查 GitHub 正式版本…');
+    let checkError = '';
     try { info = await request('/api/settings/update/check', {}, 30000); }
-    catch (error) { requesting = false; paint(); setMessage(error.message, true); return; }
-    finally { requesting = false; }
-    paint();
+    catch (error) { checkError = error.message; }
+    finally { requesting = false; paint(); }
+    if (checkError && active()) setMessage(checkError, true);
   });
   install.addEventListener('click', async () => {
     if (requesting || info?.busy || !info?.available || !info?.supported || !info?.asset_ready) return;
@@ -173,17 +168,16 @@ async function mountSettingsUpdate(main, mirrorChanged) {
     info = await request('/api/settings/update');
     if (!active()) return;
     paint();
-    if (info.busy) { panel.open = true; queue(); }
+    if (info.busy) queue();
     else {
       let pending;
       try { pending = JSON.parse(sessionStorage.getItem(pendingKey) || 'null'); } catch {}
       if (pending && pending.started_at > Date.now() - 30 * 60000 && ['completed', 'rolled_back', 'error'].includes(info.state?.phase)) {
-        panel.open = true;
         toast(info.state.phase === 'completed' ? '更新完成' : info.state.message || '更新失败', info.state.phase === 'completed' ? 'ok' : 'err');
       }
-      if (!info.busy) forget();
+      forget();
     }
   } catch (error) {
-    if (active()) { if (error.status === 401) { stopped = true; showLogin(); } else setMessage(error.message, true); }
+    if (active()) setMessage(error.message, true);
   }
 }

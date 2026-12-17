@@ -21,12 +21,45 @@ func ReadSSEData(body io.Reader, consume func(Frame) error) error {
 	return readSSE(body, consume, false)
 }
 
+// SSE permits CR, LF and CRLF. Dispatch on CR immediately, then ignore a
+// following LF even when it arrives in a different network read.
+func splitSSELines() bufio.SplitFunc {
+	afterCR := false
+	return func(data []byte, atEOF bool) (int, []byte, error) {
+		start := 0
+		if afterCR && len(data) > 0 {
+			afterCR = false
+			if data[0] == '\n' {
+				start = 1
+			}
+		}
+		if i := bytes.IndexAny(data[start:], "\r\n"); i >= 0 {
+			end := start + i
+			afterCR = data[end] == '\r'
+			return end + 1, data[start:end], nil
+		}
+		if atEOF && len(data) > start {
+			return len(data), data[start:], nil
+		}
+		return start, nil, nil
+	}
+}
+
 func readSSE(body io.Reader, consume func(Frame) error, preserveRaw bool) error {
+	const maxEventSize = 32 << 20
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 4096), 32<<20)
+	scanner.Split(splitSSELines())
+	scanner.Buffer(make([]byte, 4096), maxEventSize)
 	var lines, data []string
 	hasLines := false
 	size := 0
+	reset := func(values []string) []string {
+		if cap(values) > 64 {
+			return nil
+		}
+		clear(values)
+		return values[:0]
+	}
 	flush := func() error {
 		size = 0
 		if !hasLines {
@@ -38,44 +71,42 @@ func readSSE(body io.Reader, consume func(Frame) error, preserveRaw bool) error 
 		}
 		// Reuse small index slices without retaining strings from prior frames
 		// or the capacity of an unusually large multiline event.
-		clear(lines)
-		if cap(lines) > 64 {
-			lines = nil
-		} else {
-			lines = lines[:0]
-		}
-		clear(data)
-		if cap(data) > 64 {
-			data = nil
-		} else {
-			data = data[:0]
-		}
+		lines, data = reset(lines), reset(data)
 		hasLines = false
 		return consume(f)
 	}
+	firstLine := true
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		size += len(line) + 1
-		if size > 32<<20 {
+		if size > maxEventSize {
 			return fmt.Errorf("上游 SSE 事件超过 32MB")
+		}
+		if firstLine {
+			line = bytes.TrimPrefix(line, []byte("\xef\xbb\xbf"))
+			firstLine = false
 		}
 		if len(line) == 0 {
 			if e := flush(); e != nil {
 				return e
 			}
-		} else {
-			hasLines = true
-			isData := bytes.HasPrefix(line, []byte("data:"))
-			if preserveRaw || isData {
-				// Copy retained lines: the scanner reuses its byte buffer.
-				text := string(line)
-				if preserveRaw {
-					lines = append(lines, text)
-				}
-				if isData {
-					data = append(data, strings.TrimPrefix(text[5:], " "))
-				}
-			}
+			continue
+		}
+		hasLines = true
+		isData := bytes.HasPrefix(line, []byte("data:"))
+		if !isData && bytes.Equal(line, []byte("data")) {
+			data = append(data, "")
+		}
+		if !preserveRaw && !isData {
+			continue
+		}
+		// The scanner reuses its buffer. Share one copy between Raw and Data.
+		text := string(line)
+		if preserveRaw {
+			lines = append(lines, text)
+		}
+		if isData {
+			data = append(data, strings.TrimPrefix(text[5:], " "))
 		}
 	}
 	if e := scanner.Err(); e != nil {
@@ -104,6 +135,7 @@ func (e Event) StartsStream(protocol string) bool {
 
 type Result struct {
 	Text, Reasoning, FinishReason string
+	HasText, HasReasoning         bool `json:"-"`
 	TraceID, UsageWarning         string
 	Native, Usage                 shared.M
 	Calls, Output                 []any

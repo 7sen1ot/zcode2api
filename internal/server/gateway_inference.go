@@ -12,24 +12,24 @@ import (
 )
 
 type inferOptions struct {
-	Key, Body                                shared.M
-	Upstream                                 *wire.PreparedRequest
-	KeyHash                                  string
-	Tools                                    *wire.ToolCatalog
-	AnthropicBeta                            []string
-	Source                                   inferenceSource
-	Protocol, Model, Level, ID, IP, Affinity string
-	SessionID                                string
-	RetryAccount                             string // Preference for this request's next ordinary retry.
-	Sticky                                   float64
-	Stream                                   bool
-	OnEvent                                  func(wire.Event) error
-	OnAdmitted                               func()
-	Timing                                   *requestTiming
-	Admission                                time.Duration
-	BudgetDeadline                           time.Time
-	Throttle                                 *throttleWindow
-	Recovery                                 *poolRecoveryLease
+	gatewayIdentity
+	Upstream                             *wire.PreparedRequest
+	Tools                                *wire.ToolCatalog
+	AnthropicBeta                        []string
+	WebSearchBeta                        bool
+	Source                               inferenceSource
+	Protocol, Model, Level, ID, Affinity string
+	SessionID                            string
+	RetryAccount                         string // Preference for this request's next ordinary retry.
+	Sticky                               float64
+	Stream                               bool
+	OnEvent                              func(wire.Event) error
+	OnAdmitted                           func()
+	Timing                               *requestTiming
+	Admission                            time.Duration
+	BudgetDeadline                       time.Time
+	Throttle                             *throttleWindow
+	Recovery                             *poolRecoveryLease
 }
 
 func (a *App) retryParams() shared.M {
@@ -48,6 +48,7 @@ func (a *App) infer(ctx context.Context, o inferOptions) (*wire.Result, *fault.F
 	o.Recovery = &poolRecoveryLease{}
 	defer a.releasePoolRecovery(o.Recovery)
 	p := a.retryParams()
+	slotWait := busyWait(p)
 	budget := shared.Ms(p["total_budget_ms"])
 	if budget <= 0 {
 		budget = 10 * time.Second
@@ -94,7 +95,8 @@ func (a *App) infer(ctx context.Context, o inferOptions) (*wire.Result, *fault.F
 			return fail(o.Throttle.expired(last))
 		}
 		start := time.Now()
-		assigned, e := a.acquire(ctx, o, excluded, min(busyWait(p), time.Until(budgetDeadline)))
+		// Dispatch always applies the overall budget in addition to the slot deadline.
+		assigned, e := a.acquire(ctx, o, excluded, slotWait)
 		o.Timing.queue += time.Since(start)
 		if e != nil {
 			if f, ok := e.(*fault.Failure); ok {

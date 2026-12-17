@@ -87,6 +87,14 @@ function saveToken(token) {
   sessionStorage.removeItem(TOKEN_KEY);
 }
 
+// A late 401 must not sign out a session opened in another tab.
+function expireAdminSession(token) {
+  if (token !== TOKEN || token !== (localStorage.getItem(TOKEN_KEY) || '')) return false;
+  saveToken('');
+  showLogin();
+  return true;
+}
+
 window.addEventListener('storage', event => {
   if (event.storageArea !== localStorage || (event.key !== TOKEN_KEY && event.key !== null)) return;
   const token = localStorage.getItem(TOKEN_KEY) || '';
@@ -114,7 +122,7 @@ async function api(path, { token = TOKEN, body, method = 'GET', reauthenticate =
         ...(hasBody ? { 'content-type': 'application/json' } : {}),
         ...(token ? { authorization: 'Bearer ' + token } : {}),
       },
-      body: hasBody ? JSON.stringify(body) : undefined,
+      body: hasBody && !(body instanceof Blob) ? JSON.stringify(body) : body,
     });
     const data = await res.json().catch(error => {
       if (controller.signal.aborted) throw error;
@@ -122,10 +130,7 @@ async function api(path, { token = TOKEN, body, method = 'GET', reauthenticate =
       return {};
     });
     if (!res.ok) {
-      if (res.status === 401 && reauthenticate && token === TOKEN && token === (localStorage.getItem(TOKEN_KEY) || '')) {
-        saveToken('');
-        showLogin();
-      }
+      if (res.status === 401 && reauthenticate) expireAdminSession(token);
       throw Object.assign(new Error(data.error || data.msg || `HTTP ${res.status}`), { status: res.status, code: data.code, error_reason: data.error_reason, error_detail: data.error_detail, http_status: data.http_status });
     }
     return data;
@@ -177,6 +182,7 @@ document.addEventListener('submit', (e) => {
 }, true);
 
 function showLogin() {
+  if (currentPage === 'settings') flushSettingsDraft?.();
   bootController?.abort();
   bootController = null;
   pendingRender = null;
@@ -289,6 +295,7 @@ function restoreRoute(route) {
 }
 async function mayLeaveSettings() {
   if (currentPage === 'settings' && settingsSaving) { toast('保存中'); return false; }
+  if (currentPage === 'settings') flushSettingsDraft?.();
   return true;
 }
 async function navigateTo(page) {
@@ -296,7 +303,6 @@ async function navigateTo(page) {
   if (!await mayLeaveSettings()) return false;
   currentPage = page;
   settingsSection = '';
-  delete $('#main').dataset.fp;
   syncRoute(false);
   renderNav();
   const task = render();
@@ -314,7 +320,6 @@ window.addEventListener('hashchange', async () => {
   }
   if (!await mayLeaveSettings()) { history.replaceState(null, '', routeURL); return; }
   restoreRoute(route);
-  delete $('#main').dataset.fp;
   syncRoute(); renderNav(); await render();
   window.scrollTo({ top: 0, behavior: 'instant' });
 });
@@ -686,26 +691,30 @@ async function pageDashboard(main, read) {
   const d = await read('/api/dashboard?' + new URLSearchParams({ hours, view: 'overview' }));
   if (currentPage !== 'dashboard' || hours !== (window._dashboardHours || 'all')) return;
   const usage = d.usage_period || d.usage_total || {};
-  const fp = JSON.stringify([d.summary, d.busy_24h, d.cache_24h, d.cache_trend_24h?.byHour, d.cache_trend_24h?.breakdown, usage, hours, Math.floor(Date.now() / 60000)]);
+  const metrics = [hours, usage.total_tokens, usage.input_tokens, usage.output_tokens,
+    d.busy_24h.total, d.busy_24h.busy, d.cache_24h?.cached_tokens, d.cache_24h?.input_tokens,
+    d.summary.count, d.summary.activeCount, d.summary.totalRemaining, ...Object.entries(d.summary.remainingByModel || {}).flat()];
   const updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   const timestamp = $('.updated-at', main);
-  if (main.dataset.fp === fp && timestamp) {
+  const previous = timestamp?.dashboardMetrics;
+  if (previous?.length === metrics.length && metrics.every((value, i) => value === previous[i]) &&
+      tokenCacheChartMatches($('#dashboard-trend', main), d.cache_trend_24h)) {
     timestamp.textContent = updatedAt;
     return;
   }
-  main.dataset.fp = fp;
   const cached = Number(d.cache_24h?.cached_tokens) || 0, cacheInput = Number(d.cache_24h?.input_tokens) || 0;
   const cacheRate = cacheInput > 0 ? (cached / cacheInput * 100).toFixed(1) + '%' : '—';
   const busyPct = d.busy_24h.total ? (d.busy_24h.busy / d.busy_24h.total * 100).toFixed(1) + '%' : '—';
   const input = Math.max(0, Number(usage.input_tokens) || 0), output = Math.max(0, Number(usage.output_tokens) || 0);
-  const tokenTotal = input + output, inputPercent = tokenTotal ? input / tokenTotal * 100 : 0;
+  const tokenTotal = UI.usageTokens(usage.total_tokens, input, output);
+  const parts = input + output, inputPercent = parts ? input / parts * 100 : 0;
   main.innerHTML = `
     ${pagehead('仪表盘', `<span class="updated-at">${updatedAt}</span><button type="button" class="btn" id="dashboard-refresh">${icon('refresh', 14)}刷新</button>`)}
     <section class="dashboard-overview" aria-label="额度与账号池概览">
       <div class="quota-hero">
         <div class="dashboard-usage-heading"><span class="eyebrow">Token 用量</span><select id="dashboard-hours" class="round" aria-label="用量统计时间范围"><option value="all">全部时间</option><option value="24">近 24 小时</option><option value="168">近 7 天</option><option value="720">近 30 天</option></select></div>
-        <div class="hero-number">${fmtInt(usage.total_tokens)}</div>
-        <div class="token-composition${tokenTotal ? '' : ' is-empty'}" role="img" aria-label="输入 ${fmtInt(input)} Token，输出 ${fmtInt(output)} Token"><span class="token-composition-input" style="width:${inputPercent}%" title="输入 ${fmtInt(input)} Token · ${inputPercent.toFixed(1)}%"></span><span class="token-composition-output" style="width:${tokenTotal ? 100 - inputPercent : 0}%" title="输出 ${fmtInt(output)} Token · ${(tokenTotal ? 100 - inputPercent : 0).toFixed(1)}%"></span></div>
+        <div class="hero-number">${fmtInt(tokenTotal)}</div>
+        <div class="token-composition${parts ? '' : ' is-empty'}" role="img" aria-label="输入 ${fmtInt(input)} Token，输出 ${fmtInt(output)} Token"><span class="token-composition-input" style="width:${inputPercent}%" title="输入 ${fmtInt(input)} Token · ${inputPercent.toFixed(1)}%"></span><span class="token-composition-output" style="width:${parts ? 100 - inputPercent : 0}%" title="输出 ${fmtInt(output)} Token · ${(parts ? 100 - inputPercent : 0).toFixed(1)}%"></span></div>
         <div class="dashboard-usage-breakdown"><div data-token-part="input"><span><i class="token-input-dot" aria-hidden="true"></i>输入</span><strong>${fmtInt(input)}</strong></div><div data-token-part="output"><span><i class="token-output-dot" aria-hidden="true"></i>输出</span><strong>${fmtInt(output)}</strong></div></div>
       </div>
       <div class="pool-health">
@@ -723,12 +732,12 @@ async function pageDashboard(main, read) {
     <section id="dashboard-trend" class="combo-chart-card"></section>`;
 
   renderTokenCacheChart($('#dashboard-trend', main), d.cache_trend_24h);
+  $('.updated-at', main).dashboardMetrics = metrics;
   $('#dashboard-refresh', main).addEventListener('click', event => buttonAction(event.currentTarget, () => render({ swap: true })));
   const range = $('#dashboard-hours', main);
   range.value = hours;
   range.addEventListener('change', () => {
     window._dashboardHours = range.value;
-    delete main.dataset.fp;
     syncRoute();
     render({ swap: true });
   });
@@ -905,7 +914,7 @@ function exportAccountsModal(accounts, filtered) {
 
 function importAccountsModal(groups) {
   const form = h(`<form class="dialog-form">
-    <label class="dialog-field">账号文件<input class="account-transfer-file" type="file" name="file" accept=".json,application/json" required></label>
+    <label class="dialog-field">账号文件<input class="account-transfer-file" type="file" name="file" accept=".json,application/json" required><small>支持本程序导出的 JSON 文件和 magpie-zcode-auth 文件。</small></label>
     <div class="dialog-field"><div class="field-label"><label for="transfer-group">导入到分组</label></div><select id="transfer-group" name="group"><option value="">自动分配主力分组</option>${groups.map(group => `<option value="${esc(group.id)}">${esc(group.name)}</option>`).join('')}</select></div>
     <p class="dialog-error error" role="alert"></p>
     <div class="modal-actions"><button type="button" class="btn" data-cancel>取消</button><button type="submit" class="btn primary" disabled>${icon('import', 14)}导入账号</button></div>
@@ -922,14 +931,13 @@ function importAccountsModal(groups) {
     const file = input.files[0];
     if (!file) throw new Error('请选择账号文件。');
     const text = (await file.text()).replace(/^\uFEFF/, '');
-    let data;
-    try { data = JSON.parse(text); }
-    catch { throw new Error('文件不是有效的 JSON，请选择本程序导出的账号文件。'); }
-    if (data?.format !== 'zcode2api-accounts' || data.version !== 1 || !Array.isArray(data.accounts) || !data.accounts.length) {
-      throw new Error('文件格式或版本不支持，请选择本程序导出的账号文件。');
-    }
-    const body = { data, group_id: form.elements.group.value || null };
-    if (new Blob([JSON.stringify(body)]).size > 32 * 1024 * 1024) throw new Error('文件内容过大，请分批导入。');
+    // Check for one JSON value before embedding it. The server validates the
+    // file format and entries, without a JS number round-trip on their IDs.
+    try { JSON.parse(text); }
+    catch { throw new Error('账号文件不是有效的 JSON。'); }
+    const group = JSON.stringify(form.elements.group.value || null);
+    const body = new Blob(['{"data":', text, ',"group_id":', group, '}'], { type: 'application/json' });
+    if (body.size > 32 * 1024 * 1024) throw new Error('文件内容过大，请分批导入。');
     return api('/api/accounts/import', { method: 'POST', body });
   }, result => {
     dialog.close();
@@ -949,6 +957,7 @@ function groupAcceptsAccount(group, account) {
 function saveAccountPlacement(account, groupId, fields = {}) {
   const current = account.group_id || null;
   const body = groupId === current ? fields : { ...fields, group_id: groupId, expected_group_id: current };
+  if (!Object.keys(body).length) return;
   return api(`/api/accounts/${encodeURIComponent(account.id)}`, { method: 'PATCH', body });
 }
 
@@ -977,8 +986,7 @@ async function onAccountAction(e) {
       if (r.ok) render();
     }, '删除失败：');
   } else if (btn.dataset.act === 'renew') {
-    const accounts = await api('/api/accounts');
-    const a = accounts.find((item) => item.id === id);
+    const a = window._accCache?.find(item => item.id === id);
     if (!a) return toast('账号不存在', 'err');
     addAccountModal(a);
   } else if (btn.dataset.act === 'verify') {
@@ -988,9 +996,9 @@ async function onAccountAction(e) {
       render();
     }, '验证失败：');
   } else if (btn.dataset.act === 'edit') {
-    const [accounts, groups] = await Promise.all([api('/api/accounts'), api('/api/groups')]);
-    const a = accounts.find((x) => x.id === id);
+    const a = window._accCache?.find(item => item.id === id);
     if (!a) return toast('账号不存在', 'err');
+    const groups = await api('/api/groups');
     const form = h(`<div>
       <div class="kv" style="margin-bottom:12px"><b>备注</b><input id="e-label" value="${esc(a.label)}"></div>
       <div class="kv" style="margin-bottom:12px"><b>分组</b><select id="e-group">
@@ -1005,9 +1013,11 @@ async function onAccountAction(e) {
       <div class="row"><button class="btn primary" id="e-save">保存</button></div></div>`);
     const m = modal('编辑账号', form);
     $('#e-save', form).addEventListener('click', event => buttonAction(event.currentTarget, async () => {
-      await saveAccountPlacement(a, $('#e-group', form).value || null, {
-        label: $('#e-label', form).value, proxy_url: $('#e-proxy', form).value.trim() || null,
-      });
+      const label = $('#e-label', form).value, proxy = $('#e-proxy', form).value.trim();
+      const fields = {};
+      if (label !== a.label) fields.label = label;
+      if (proxy !== (a.proxy_url || '')) fields.proxy_url = proxy || null;
+      await saveAccountPlacement(a, $('#e-group', form).value || null, fields);
       toast('已保存', 'ok'); m.close(); render();
     }, '保存失败：'));
   }
@@ -1066,7 +1076,6 @@ function addAccountModal(target = null) {
         if (r.login_provider) $('#i-provider', form).value = r.login_provider;
         const saved = r.updated ? '账号凭据已更新' : '账号已导入';
         if (currentPage === 'accounts') {
-          delete $('#main').dataset.fp;
           render({ swap: true }).catch(() => toast('已保存，请刷新', 'err'));
         }
         if (!form.isConnected || form.closest('.modal-bg')?.classList.contains('closing')) { toast((r.updated ? '凭据已更新' : '账号已导入') + (r.verified ? '' : '，' + (ACC_STATUS[r.status] || '待验证')), r.verified ? 'ok' : ''); return; }
@@ -1163,7 +1172,6 @@ function addAccountModal(target = null) {
       const verification = x.verified ? '验证通过' : (ACC_STATUS[x.status] || '待验证');
       const reason = !x.verified && x.status !== 'disabled' && x.reason ? '。' + x.reason : '';
       if (currentPage === 'accounts') {
-        delete $('#main').dataset.fp;
         render({ swap: true }).catch(() => toast('已保存，请刷新', 'err'));
       }
       box.innerHTML = `
@@ -1209,36 +1217,48 @@ function addAccountModal(target = null) {
   }).catch(() => {});
 }
 
-window._oauthSeen = window._oauthSeen || new Set();
-function noteFlowSeen(flowId) {
-  if (!flowId || window._oauthSeen.has(flowId)) return;
-  window._oauthSeen.add(flowId);
-  api('/api/accounts/oauth/ack', { method: 'POST', body: { flow_ids: [flowId] } }).catch(() => {});
+// Suppress duplicate toasts locally. Unacknowledged notifications are returned
+// by the next watch request, so a failed batch can be retried without a queue.
+const shownFlows = new Set();
+function noteFlowSeen(...ids) {
+  if (!ids.length) return;
+  for (const id of ids) shownFlows.add(id);
+  return api('/api/accounts/oauth/ack', { method: 'POST', body: { flow_ids: ids } })
+    .catch(() => { /* Retry when the server returns these IDs again. */ });
 }
 function startOauthWatcher() {
   if (window._oauthWatchTimer) clearInterval(window._oauthWatchTimer);
-  let checking = false;
+  let checking = false, nextCheck = 0;
   window._oauthWatchTimer = setInterval(async () => {
-    if (checking || !TOKEN || document.hidden || document.querySelector('.modal-bg')) return;
+    if (checking || !TOKEN || document.hidden) return;
+    if (document.querySelector('.modal-bg')) { nextCheck = 0; return; }
+    const now = Date.now();
+    if (now < nextCheck) return;
     const session = TOKEN;
     checking = true;
-    let w;
-    try { w = await api('/api/accounts/oauth/watch'); } catch { return; }
-    finally { checking = false; }
-    if (session !== TOKEN) return;
-    let refresh = false;
-    for (const f of w.notified || []) {
-      if (window._oauthSeen.has(f.flow_id)) continue;
-      noteFlowSeen(f.flow_id);
-      const x = f.result || {};
-      if (f.status === 'done') {
-        toast((x.updated ? '凭据已更新' : '账号已添加') + (x.verified ? '' : `，验证未通过：${x.reason || ACC_STATUS[x.status] || x.status || '待验证'}`), x.verified ? 'ok' : 'err');
-        refresh = true;
-      } else {
-        toast(`${loginProviderLabel(f.provider)} 授权未完成：${f.error || f.status}`, 'err');
+    try {
+      const w = await api('/api/accounts/oauth/watch?view=notified').catch(() => null);
+      if (!w || session !== TOKEN || document.querySelector('.modal-bg')) return;
+      const notifications = w.notified || [];
+      if (!notifications.length) {
+        shownFlows.clear();
+        if (w.watching === false) nextCheck = now + PAGE_REFRESH_INTERVAL_MS;
+        return;
       }
-    }
-    if (refresh && ['dashboard', 'accounts'].includes(currentPage) && $('#main').dataset.loading !== '1') render({ swap: true }).catch(() => {});
+      let refresh = false;
+      for (const f of notifications) {
+        if (shownFlows.has(f.flow_id)) continue;
+        const x = f.result || {};
+        if (f.status === 'done') {
+          toast((x.updated ? '凭据已更新' : '账号已添加') + (x.verified ? '' : `，验证未通过：${x.reason || ACC_STATUS[x.status] || x.status || '待验证'}`), x.verified ? 'ok' : 'err');
+          refresh = true;
+        } else {
+          toast(`${loginProviderLabel(f.provider)} 授权未完成：${f.error || f.status}`, 'err');
+        }
+      }
+      if (refresh && ['dashboard', 'accounts'].includes(currentPage) && $('#main').dataset.loading !== '1') render({ swap: true }).catch(() => {});
+      await noteFlowSeen(...notifications.map(f => f.flow_id));
+    } finally { checking = false; }
   }, 5000);
 }
 
@@ -1264,18 +1284,24 @@ async function pageUsage(main, read) {
   const hours = window._usageHours || 24;
   const s = await read('/api/usage/stats?hours=' + hours);
   if (currentPage !== 'usage' || hours !== (window._usageHours || 24)) return;
-  let requests = 0, success = 0, input = 0, output = 0;
+  let requests = 0, success = 0, input = 0, output = 0, tokens = 0;
   for (const row of s.byHour || []) {
     requests += Number(row.reqs) || 0;
     success += Number(row.ok) || 0;
     input += Number(row.tin) || 0;
     output += Number(row.tout) || 0;
+    tokens += UI.usageTokens(row.tokens, row.tin, row.tout) ?? 0;
+  }
+  const statusCounts = new Map();
+  for (const row of s.byStatus || []) {
+    const label = UI.usageStatusLabel(row.status);
+    statusCounts.set(label, (statusCounts.get(label) || 0) + Number(row.n));
   }
   const categories = {
-    model: { label: '模型', columns: ['模型', '请求数', 'Token 用量'], rows: (s.byModel || []).map(r => [r.model || '未知', Number(r.reqs) || 0, (Number(r.tin) || 0) + (Number(r.tout) || 0)]) },
+    model: { label: '模型', columns: ['模型', '请求数', 'Token 用量'], rows: (s.byModel || []).map(r => [r.model || '未知', Number(r.reqs) || 0, UI.usageTokens(r.tokens, r.tin, r.tout) ?? 0]) },
     key: { label: '密钥', columns: ['密钥', '请求数', 'Token 用量'], rows: (s.byKey || []).map(r => [r.name || r.key_id || '匿名', Number(r.reqs) || 0, Number(r.tokens) || 0]) },
     account: { label: '账号', columns: ['账号', '请求数', '成功', '忙碌', 'Token 用量'], rows: (s.byAccount || []).map(r => [r.label || r.account_id || '未分配', Number(r.reqs) || 0, Number(r.ok) || 0, Number(r.busy) || 0, Number(r.tokens) || 0]) },
-    status: { label: '状态', columns: ['状态', '次数'], rows: (s.byStatus || []).map(r => [({ success: '成功', busy: '忙碌', error: '失败' })[r.status] || r.status || '未知', Number(r.n) || 0]) },
+    status: { label: '状态', columns: ['状态', '次数'], rows: [...statusCounts] },
   };
   const detailState = window._usageDetail || (window._usageDetail = { tab: 'model', pages: {} });
   detailState.sorts ||= {};
@@ -1286,7 +1312,7 @@ async function pageUsage(main, read) {
   <section><div class="cards multicol usage-summary">
     ${statcard('请求数', fmtInt(requests), { tone: 'neutral', icon: 'activity' })}
     ${statcard('成功率', requests ? `${(success / requests * 100).toFixed(1)}%` : '—', { tone: 'success', icon: 'shield', hint: `${fmtInt(success)} 次成功` })}
-    ${statcard('Token 用量', fmtInt(input + output), { tone: 'neutral', icon: 'zap', hint: `输入 ${fmtInt(input)} · 输出 ${fmtInt(output)}` })}
+    ${statcard('Token 用量', fmtInt(tokens), { tone: 'neutral', icon: 'zap', hint: `输入 ${fmtInt(input)} · 输出 ${fmtInt(output)}` })}
     ${statcard('首 Token 时间 P50 / P95', s.ttft ? `${fmtInt(s.ttft.p50)}<small> / ${fmtInt(s.ttft.p95)} ms</small>` : '—', { icon: 'timer' })}
   </div></section>
   <section id="usage-chart" class="combo-chart-card"></section>
@@ -1341,7 +1367,7 @@ async function pageUsage(main, read) {
     if (!e.target.matches('[data-usage-tab]') || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     e.preventDefault();
     const ids = Object.keys(categories), index = ids.indexOf(detailState.tab);
-    detailState.tab = e.key === 'Home' ? ids[0] : e.key === 'End' ? ids.at(-1) : ids[(index + (e.key === 'ArrowRight' ? 1 : -1) + ids.length) % ids.length];
+    detailState.tab = e.key === 'Home' ? ids[0] : e.key === 'End' ? ids[ids.length - 1] : ids[(index + (e.key === 'ArrowRight' ? 1 : -1) + ids.length) % ids.length];
     renderDetail(true);
   });
   renderDetail();
@@ -1858,8 +1884,10 @@ async function boot() {
     if (!['dashboard', 'accounts', 'logs', 'usage'].includes(currentPage) || Date.now() - lastRefreshAt < PAGE_REFRESH_INTERVAL_MS) return;
     const main = $('#main');
     if (document.querySelector('.modal-bg') || main.dataset.loading === '1' || openSelection) return;
-    if (currentPage === 'accounts' && (main.contains(document.activeElement) || main.querySelector('details[open]'))) return;
-    if (['dashboard', 'usage'].includes(currentPage) && (main.querySelector('.combo-chart-card:hover') || main.contains(document.activeElement) || activeHint)) return;
+    const focus = document.activeElement;
+    const interacting = main.contains(focus) && focus.matches('input, textarea, select, [contenteditable="true"], button:focus-visible, [data-combo-index]');
+    if (currentPage === 'accounts' && (interacting || main.querySelector('details[open]'))) return;
+    if (['dashboard', 'usage'].includes(currentPage) && (main.querySelector('.combo-chart-card:hover') || interacting || activeHint)) return;
     if (currentPage === 'logs' && (!Z2ALogs.canAutoRefresh(main) || activeHint)) return;
     render({ swap: true, live: currentPage === 'logs' }).catch(() => {});
   }, 1000);

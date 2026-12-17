@@ -89,8 +89,8 @@ func (a *App) startOAuth(ctx context.Context, provider, target string, force boo
 
 type oauthInit struct {
 	id, encryptedToken, authorizeURL string
-	expires                         int64
-	interval                        float64
+	expires                          int64
+	interval                         float64
 }
 
 func (a *App) initOAuth(ctx context.Context, provider string) (*oauthInit, error) {
@@ -126,7 +126,7 @@ func (a *App) initOAuth(ctx context.Context, provider string) (*oauthInit, error
 		u.RawQuery = query.Encode()
 		authorizeURL = u.String()
 	}
-	enc, e := accountdata.Encrypt(token, a.secret)
+	enc, e := a.credentials.Encrypt(token)
 	if e != nil {
 		return nil, e
 	}
@@ -195,7 +195,7 @@ func (a *App) watchOAuth(id string) {
 			if shared.Integer(r["expires_at"]) <= shared.NowMS() {
 				continue
 			}
-			token, e := accountdata.Decrypt(shared.Str(r["poll_token_enc"]), a.secret)
+			token, e := a.credentials.Decrypt(shared.Str(r["poll_token_enc"]))
 			if e != nil {
 				_ = a.exec("UPDATE oauth_flows SET status='failed',poll_token_enc='',error=?,updated_at=? WHERE flow_id=? AND status='pending'", "无法恢复授权流程", shared.NowMS(), id)
 				return

@@ -51,10 +51,8 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	if token == "" {
 		return nil, fmt.Errorf("该账号无 zcode_jwt，无法领取")
 	}
-	if e := captchasdk.ValidateClaimVerification(verification); e != nil {
-		return nil, e
-	}
 	if manual {
+		// The HTTP handler validates manual input before acquiring any locks.
 		ctx = claimBatchProxyContext(ctx, verification)
 	}
 	if due, scheduled := ctx.Value(scheduledClaimContextKey{}).(int64); scheduled {
@@ -217,7 +215,8 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 		}
 		diagnostic["initial_http_status"], diagnostic["http_status"] = res.Status, res.Status
 	}
-	if captchasdk.ClaimResponseRequiresVerification(res) {
+	challenge := captchasdk.ClaimResponseRequiresVerification(res)
+	if challenge {
 		if ticket.param != "" {
 			a.rejectCaptchaTicket(ticket)
 			if failure := fault.ApiResponseFailure(res); failure.Code == "F014" || failure.Code == "F020" {
@@ -229,12 +228,14 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 	}
 	data := shared.Obj(res.JSON["data"])
 	p := shared.Obj(data["plan"])
-	ok := res.Status == 200 && shared.CodeIs(res.JSON["code"], 0) && len(p) > 0
+	accepted := res.OK && shared.CodeIs(res.JSON["code"], 0)
+	ok := accepted && len(p) > 0
+	missingPlan := accepted && len(p) == 0
 	var code any
 	if raw := shared.First(shared.Obj(res.JSON["error"])["code"], res.JSON["code"]); raw != nil {
 		code = shared.Str(raw)
 	}
-	if verificationFailure == nil && (res.Status >= 500 || res.Status == 408 || (res.Status == 200 && code == nil) || (res.OK && shared.CodeIs(res.JSON["code"], 0) && len(p) == 0)) {
+	if verificationFailure == nil && (res.Status >= 500 || res.Status == 408 || (res.Status == 200 && code == nil) || missingPlan) {
 		if confirmed, confirmErr := a.reconcilePendingClaim(context.WithoutCancel(ctx), r, plan, trigger); confirmErr != nil || confirmed != nil {
 			return confirmed, confirmErr
 		}
@@ -249,11 +250,11 @@ func (a *App) claim(ctx context.Context, id, plan, trigger string, verification 
 			// short message hides the claim endpoint's actual business error.
 			diagnostic["upstream_error"] = fault.FailureDetail(failure)
 		}
-		if res.OK && shared.CodeIs(res.JSON["code"], 0) && len(p) == 0 {
+		if missingPlan {
 			failure = &fault.Failure{Kind: "server", Code: "claim_invalid_response", Message: "领取响应缺少卡片信息，请刷新领取状态"}
 		}
 	}
-	requiresVerification := !completed && captchasdk.ClaimResponseRequiresVerification(res)
+	requiresVerification := !completed && challenge
 	if alreadyClaimed {
 		message = "该账号已领取过"
 	} else if verificationFailure != nil {

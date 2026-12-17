@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	accountdata "zcode2api/internal/account"
+	"zcode2api/internal/fault"
 	"zcode2api/internal/shared"
 	"zcode2api/internal/storage"
 )
@@ -46,7 +48,7 @@ func (a *App) exportAccounts(b shared.M) (any, int, error) {
 			return adminError(409, "账号 "+shared.Str(r["id"])+" 的凭据损坏，未导出")
 		}
 		for key, value := range encrypted {
-			plain, err := accountdata.Decrypt(value, a.secret)
+			plain, err := a.credentials.Decrypt(value)
 			if err != nil {
 				return adminError(409, "账号 "+shared.Str(r["id"])+" 的凭据无法解密，未导出")
 			}
@@ -72,10 +74,27 @@ func (a *App) exportAccounts(b shared.M) (any, int, error) {
 		return adminError(400, "每次可导出 1–10000 个账号，请调整筛选范围")
 	}
 	// Leave room for the import request envelope under readBody's 32 MiB limit.
-	if shared.JSONSize(file) > 30<<20 {
+	encoded, err := json.Marshal(file)
+	if err != nil {
+		return nil, 500, err
+	}
+	if len(encoded) > 30<<20 {
 		return adminError(400, "导出文件过大，请缩小筛选范围后分批导出")
 	}
-	return file, 200, nil
+	return json.RawMessage(encoded), 200, nil
+}
+
+// Leave the account file encoded until the importer decodes its typed entries.
+func readAccountImportBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
+	body, err := readBodyBytes(w, r)
+	if err != nil {
+		return nil, err
+	}
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(shared.TrimJSONBOM(body), &envelope) != nil || envelope == nil {
+		return nil, fault.Invalid("请求体必须为 JSON 对象")
+	}
+	return shared.M{"data": envelope["data"], "group_id": shared.ParseBytes(envelope["group_id"], nil)}, nil
 }
 
 func (a *App) importAccountData(ctx context.Context, data, groupID any, source string) (any, int, error) {
@@ -128,7 +147,10 @@ func (a *App) importAccountEntries(ctx context.Context, entries []accountdata.Tr
 	}
 	for _, value := range rows {
 		r := shared.Obj(value)
-		entry := accountdata.TransferEntry{Family: shared.Str(r["family"]), CustomerID: shared.Str(r["customer_id"]), Tokens: a.accountTokens(r)}
+		entry := accountdata.TransferEntry{
+			Family: shared.Str(r["family"]), CustomerID: shared.Str(r["customer_id"]),
+			Tokens: a.accountTokens(r, "active_provider", "zcode_jwt", "web_jwt", "business_token"),
+		}
 		for _, key := range entry.IdentityKeys() {
 			seen[key] = shared.Str(r["id"])
 		}
@@ -284,7 +306,7 @@ func registrationCredentialFiles(directory string) ([]string, error) {
 	return files, nil
 }
 
-// Keep the existing client import path usable without changing the frontend.
+// Recognize account exports even after a user renames the file.
 // Desktop credentials.json still follows the original decrypt/import flow.
 func (a *App) importRegistrationLocal(ctx context.Context, b shared.M) (shared.M, bool, error) {
 	path := strings.TrimSpace(shared.Str(b["credentials_path"]))
@@ -308,7 +330,8 @@ func (a *App) importRegistrationLocal(ctx context.Context, b shared.M) (shared.M
 		matched = true
 	} else if data, err := accountdata.ReadClientCredentialFile(path, 1<<20); err == nil {
 		var document map[string]json.RawMessage
-		matched = json.Unmarshal(data, &document) == nil && document["zcode"] != nil
+		matched = json.Unmarshal(shared.TrimJSONBOM(data), &document) == nil &&
+			(document["zcode"] != nil || shared.ParseBytes(document["format"], nil) == accountdata.TransferFormat)
 	}
 	if !matched {
 		return nil, false, nil
@@ -319,7 +342,7 @@ func (a *App) importRegistrationLocal(ctx context.Context, b shared.M) (shared.M
 	}
 	result := shared.Obj(body)
 	if status == 200 {
-		result["login_provider"], result["verified"], result["status"] = "zai", false, "unverified"
+		result["verified"], result["status"] = false, "unverified"
 		result["reason"] = fmt.Sprintf("已导入 %d 个账号，跳过 %d 个重复账号；新增账号将自动刷新额度", shared.Integer(result["imported"]), shared.Integer(result["skipped"]))
 		if ids, ok := result["account_ids"].([]string); ok && len(ids) > 0 {
 			result["id"] = ids[0]
@@ -327,6 +350,7 @@ func (a *App) importRegistrationLocal(ctx context.Context, b shared.M) (shared.M
 				result["status"] = nil
 				result["reason"] = shared.Str(result["reason"]) + "，暂时无法读取账号状态"
 			} else if account != nil {
+				result["login_provider"] = a.accountLoginProvider(account)
 				result["status"] = account["status"]
 				result["verified"] = account["status"] == "active"
 			}

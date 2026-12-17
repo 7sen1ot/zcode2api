@@ -3,9 +3,9 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
-	"sort"
+	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -16,37 +16,36 @@ import (
 	"zcode2api/internal/storage"
 )
 
-const balanceCacheTTL = 5 * time.Second
-
 const balanceSnapshotBaseline = time.Minute
 
-type balanceFlight struct {
-	accountID string
-	done      chan struct{}
-	cancel    context.CancelFunc
-	waiters   int
-	completed bool
-	result    shared.M
-	err       error
+type balanceKey struct {
+	id, tokens, device, proxy string
+	config, generation        uint64
 }
 
-type balanceCacheEntry struct {
-	scope      string
-	generation uint64
-	until      time.Time
-	result     shared.M
+type balanceFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	result  shared.M
+	err     error
+}
+
+type snapshotBucket struct {
+	bucket, entitlement, meter string
+	total, used, remaining     float64
+	expires                    int64
 }
 
 type balanceSnapshotState struct {
-	fingerprint string
-	at          int64
+	buckets map[snapshotBucket]int
+	at      int64
 }
 
 type balanceManager struct {
 	slots       chan struct{}
 	mu          sync.Mutex
-	flights     map[string]*balanceFlight
-	cache       map[string]balanceCacheEntry
+	flights     map[balanceKey]*balanceFlight
 	generations map[string]uint64
 	sequence    uint64
 	applyMu     sync.Mutex
@@ -54,8 +53,13 @@ type balanceManager struct {
 	snapshots   map[string]balanceSnapshotState // Protected by applyMu.
 }
 
-func (a *App) balanceScope(r shared.M) string {
-	return shared.JSONHash([]any{r["id"], r["enc_tokens"], r["device_mid"], r["proxy_url"], a.origin, a.zcodeVersion(), a.configValue("outbound_proxy")})
+// Generation changes hold both mu and applyMu. Readers hold either lock.
+func (m *balanceManager) key(r shared.M, config uint64) balanceKey {
+	id := shared.Str(r["id"])
+	return balanceKey{
+		id: id, tokens: shared.Str(r["enc_tokens"]), device: shared.Str(r["device_mid"]),
+		proxy: shared.Str(r["proxy_url"]), config: config, generation: m.generations[id],
+	}
 }
 
 func (a *App) invalidateClaimBalance(id string, scheduleRefresh bool) bool {
@@ -97,70 +101,50 @@ func (a *App) markQuotaExhausted(snapshot shared.M, model string) bool {
 func (a *App) invalidateBalanceLocked(id string) {
 	a.balances.mu.Lock()
 	defer a.balances.mu.Unlock()
-	if a.balances.generations == nil {
-		a.balances.generations = map[string]uint64{}
-	}
 	a.balances.generations[id]++
-	delete(a.balances.cache, id)
 }
 
 // The caller holds applyMu through account deletion. Detached flights still
-// notify their waiters, but can no longer publish a cache entry.
+// notify their waiters, but can no longer publish a result.
 func (m *balanceManager) forgetAccountLocked(id string) {
 	delete(m.applied, id)
 	delete(m.snapshots, id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.cache, id)
 	delete(m.generations, id)
 	for key, flight := range m.flights {
-		if flight.accountID == id {
+		if key.id == id {
 			delete(m.flights, key)
 			flight.cancel()
 		}
 	}
 }
 
-func (a *App) balanceResultCurrent(r, result shared.M) bool {
-	scope, tracked := result["_balance_scope"].(string)
-	if !tracked {
-		return true
-	}
-	if scope != a.balanceScope(r) {
-		return false
-	}
-	a.balances.mu.Lock()
-	defer a.balances.mu.Unlock()
-	return shared.Integer(result["_balance_generation"]) == int64(a.balances.generations[shared.Str(r["id"])])
-}
-
 // All balance-derived state changes are ordered under applyMu, including failures.
 func (a *App) canApplyBalanceLocked(account, result shared.M) bool {
-	sequence := uint64(shared.Integer(result["_balance_sequence"]))
-	return (sequence == 0 || sequence >= a.balances.applied[shared.Str(account["id"])]) && a.balanceResultCurrent(account, result)
+	key, ok := result["_balance_key"].(balanceKey)
+	sequence, _ := result["_balance_sequence"].(uint64)
+	return ok && sequence >= a.balances.applied[key.id] && key == a.balances.key(account, a.balanceConfigVersion())
 }
 
 func (m *balanceManager) markAppliedLocked(id string, result shared.M) {
-	if sequence := uint64(shared.Integer(result["_balance_sequence"])); sequence > 0 {
-		if m.applied == nil {
-			m.applied = make(map[string]uint64)
-		}
+	if sequence, ok := result["_balance_sequence"].(uint64); ok {
 		m.applied[id] = sequence
 	}
 }
 
-// Explicit refreshes bypass the short success cache, but can still join a
-// current request. Claims and credential changes invalidate earlier flights.
-func (a *App) fetchBalanceFresh(ctx context.Context, r shared.M) (shared.M, error) {
-	return a.sharedBalance(ctx, r, true)
+func (m *balanceManager) alreadyAppliedLocked(id string, result shared.M) bool {
+	seq, ok := result["_balance_sequence"].(uint64)
+	return ok && seq != 0 && m.applied[id] == seq
 }
 
-func (a *App) sharedBalance(ctx context.Context, r shared.M, fresh bool) (shared.M, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	id := shared.Str(r["id"])
-	r, err := a.readAccount(ctx, id)
+func balanceContextChanged() *fault.Failure {
+	return &fault.Failure{Kind: "canceled", Code: "balance_context_changed", Message: "余额查询期间账号或额度已更新，请重新刷新", Retryable: true}
+}
+
+// A claim or inference may have started with an earlier account snapshot.
+func (a *App) fetchBalanceFresh(ctx context.Context, r shared.M) (shared.M, error) {
+	r, err := a.readAccount(ctx, shared.Str(r["id"]))
 	if err != nil {
 		return nil, err
 	}
@@ -170,62 +154,46 @@ func (a *App) sharedBalance(ctx context.Context, r shared.M, fresh bool) (shared
 	if r["status"] == "disabled" {
 		return nil, errAccountDisabled
 	}
-	scope := a.balanceScope(r)
+	return a.sharedBalance(ctx, r, a.loginJWT(r))
+}
+
+// Share only overlapping requests. The poll schedule determines freshness,
+// including when the configured interval is shorter than five seconds.
+func (a *App) sharedBalance(ctx context.Context, r shared.M, jwt string) (shared.M, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	config := a.balanceConfigVersion()
 	manager := &a.balances
 	manager.mu.Lock()
-	generation := manager.generations[id]
-	if cached, ok := manager.cache[id]; !fresh && ok && cached.scope == scope && cached.generation == generation && time.Now().Before(cached.until) {
-		result := cached.result
-		manager.mu.Unlock()
-		return shared.Clone(result), nil
-	}
-	key := fmt.Sprintf("%s|%s|%d", id, scope, generation)
+	key := manager.key(r, config)
+	id := key.id
 	flight := manager.flights[key]
 	if flight == nil {
-		if manager.flights == nil {
-			manager.flights = map[string]*balanceFlight{}
-		}
 		// One canceled caller must not terminate the request for other waiters.
 		requestCtx, cancel := context.WithCancel(a.ctx)
-		flight = &balanceFlight{accountID: id, done: make(chan struct{}), cancel: cancel}
+		flight = &balanceFlight{done: make(chan struct{}), cancel: cancel}
 		manager.flights[key] = flight
 		requestedAt := shared.NowMS()
 		a.background(func() {
 			defer cancel()
-			result, err := a.fetchBalanceUpstream(requestCtx, r)
-			current, readErr := a.readAccount(requestCtx, id)
-			currentScope := a.balanceScope(current)
+			result, err := a.fetchBalanceUpstream(requestCtx, r, jwt)
+			currentConfig := a.balanceConfigVersion()
 			manager.mu.Lock()
-			if readErr != nil && manager.flights[key] == flight {
-				err = readErr
-			} else if manager.flights[key] != flight || current == nil || currentScope != scope || manager.generations[id] != generation {
-				err = &fault.Failure{Kind: "canceled", Code: "balance_context_changed", Message: "余额查询期间账号或额度已更新，请重新刷新", Retryable: true}
+			if manager.flights[key] != flight || currentConfig != key.config || manager.generations[id] != key.generation {
+				err = balanceContextChanged()
 			} else {
 				if result == nil {
 					result = shared.M{}
 				}
-				result["_balance_scope"], result["_balance_generation"] = scope, generation
+				result["_balance_key"] = key
 				manager.sequence++
 				result["_balance_sequence"] = manager.sequence
 				result["_balance_requested_at"] = requestedAt
 			}
-			flight.result, flight.err, flight.completed = result, err, true
+			flight.result, flight.err = result, err
 			if manager.flights[key] == flight {
 				delete(manager.flights, key)
-				if err == nil && requestCtx.Err() == nil && shared.Truth(result["ok"]) {
-					if manager.cache == nil {
-						manager.cache = map[string]balanceCacheEntry{}
-					}
-					if len(manager.cache) >= 128 {
-						for accountID := range manager.cache {
-							delete(manager.cache, accountID)
-							break
-						}
-					}
-					manager.cache[id] = balanceCacheEntry{scope: scope, generation: generation, until: time.Now().Add(balanceCacheTTL), result: result}
-				} else if cached := manager.cache[id]; cached.scope == scope && cached.generation == generation && requestCtx.Err() == nil {
-					delete(manager.cache, id)
-				}
 			}
 			close(flight.done)
 			manager.mu.Unlock()
@@ -237,100 +205,99 @@ func (a *App) sharedBalance(ctx context.Context, r shared.M, fresh bool) (shared
 	case <-ctx.Done():
 		manager.mu.Lock()
 		flight.waiters--
-		if flight.waiters == 0 && !flight.completed {
-			if manager.flights[key] == flight {
-				delete(manager.flights, key)
-			}
+		if flight.waiters == 0 && manager.flights[key] == flight {
+			delete(manager.flights, key)
 			flight.cancel()
 		}
 		manager.mu.Unlock()
 		return nil, ctx.Err()
 	case <-flight.done:
-		manager.mu.Lock()
-		flight.waiters--
+		// Closing done publishes immutable results and detaches this flight.
 		result, err := flight.result, flight.err
-		manager.mu.Unlock()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err != nil {
-			var failure *fault.Failure
-			if errors.As(err, &failure) {
-				copy := *failure
-				return shared.Clone(result), &copy
-			}
-			return shared.Clone(result), err
+		var failure *fault.Failure
+		if errors.As(err, &failure) {
+			copy := *failure
+			return result, &copy
 		}
-		current, readErr := a.readAccount(ctx, id)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if current == nil {
-			return nil, errAccountRemoved
-		}
-		if !a.balanceResultCurrent(current, result) {
-			return nil, &fault.Failure{Kind: "canceled", Code: "balance_context_changed", Message: "余额查询结果已失效，请重新刷新", Retryable: true}
-		}
-		return shared.Clone(result), nil
+		return result, err
 	}
 }
 
-func balancePayloadFingerprint(value any) string {
-	payload := maps.Clone(accountdata.BalancePayload(value))
-	delete(payload, "server_time")
-	delete(payload, "logid")
-	return shared.JSONHash(payload)
+func balanceNeedsWrite(account, fields shared.M, checkedAt int64) bool {
+	if checkedAt-shared.Integer(account["last_ok_at"]) >= balanceSnapshotBaseline.Milliseconds() {
+		return true
+	}
+	for key, value := range fields {
+		switch key {
+		case "last_balance", "last_ok_at", "zcode_jwt_last_ok_at":
+			continue
+		case "capabilities":
+			value = shared.JSON(value)
+		}
+		if account[key] != value {
+			return true
+		}
+	}
+	// Both sides are decoded JSON with json.Number. Ignore transport metadata
+	// without mutating the shared upstream result or re-encoding either tree.
+	previous := accountdata.BalanceData(account)
+	current := maps.Clone(accountdata.BalancePayload(fields["last_balance"]))
+	for _, key := range []string{"server_time", "logid"} {
+		delete(previous, key)
+		delete(current, key)
+	}
+	return !reflect.DeepEqual(previous, current)
 }
 
-func balanceSnapshotFingerprint(rows []any) string {
-	values := make([]string, 0, len(rows))
+// Compare only the persisted columns. Counts preserve duplicate buckets when
+// the upstream changes their order. SQLite stores expiry in milliseconds.
+func snapshotBuckets(rows []any, expiryScale int64) map[snapshotBucket]int {
+	values := make(map[snapshotBucket]int, len(rows))
 	for _, value := range rows {
 		r := shared.Obj(value)
-		values = append(values, shared.JSON([]any{shared.Str(r["bucket_id"]), shared.Str(r["entitlement_id"]), shared.Str(r["meter"]), shared.Num(r["total_units"]), shared.Num(r["used_units"]), shared.Num(r["remaining_units"]), shared.Integer(r["expires_at"])}))
+		values[snapshotBucket{
+			bucket: shared.Str(r["bucket_id"]), entitlement: shared.Str(r["entitlement_id"]), meter: shared.Str(r["meter"]),
+			total: shared.Num(r["total_units"]), used: shared.Num(r["used_units"]), remaining: shared.Num(r["remaining_units"]),
+			expires: shared.Integer(shared.First(r["expires_at"], r["period_end"])) * expiryScale,
+		}]++
 	}
-	sort.Strings(values)
-	return shared.JSONHash(values)
+	return values
 }
 
 // Called under applyMu. Changes are recorded immediately, with a periodic
 // baseline for the existing rolling usage calculations. Commit each set as one
 // transaction so a restart cannot leave a partially recorded snapshot.
 func (a *App) saveBalanceSnapshot(id string, balances []any) error {
-	if a.balances.snapshots == nil {
-		a.balances.snapshots = map[string]balanceSnapshotState{}
-	}
 	previous, loaded := a.balances.snapshots[id]
 	if !loaded {
 		rows, err := storage.Query(a.db, "SELECT * FROM quota_snapshots WHERE account_id=? AND ts=(SELECT MAX(ts) FROM quota_snapshots WHERE account_id=?)", id, id)
 		if err != nil {
 			return err
 		}
-		previous.fingerprint = balanceSnapshotFingerprint(rows)
 		if len(rows) > 0 {
+			previous.buckets = snapshotBuckets(rows, 1)
 			previous.at = shared.Integer(shared.Obj(rows[0])["ts"])
 		}
 	}
-	rows := make([]any, 0, len(balances))
-	for _, value := range balances {
-		r := shared.Clone(shared.Obj(value))
-		r["expires_at"] = accountdata.SecondsMS(r["expires_at"])
-		rows = append(rows, r)
-	}
-	fingerprint := balanceSnapshotFingerprint(rows)
+	buckets := snapshotBuckets(balances, 1000)
 	now := shared.NowMS()
-	if fingerprint == previous.fingerprint && now-previous.at < balanceSnapshotBaseline.Milliseconds() {
+	if now-previous.at < balanceSnapshotBaseline.Milliseconds() && maps.Equal(buckets, previous.buckets) {
 		a.balances.snapshots[id] = previous
 		return nil
 	}
-	if len(rows) > 0 {
+	if len(balances) > 0 {
 		tx, err := a.db.Begin()
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		for _, value := range rows {
+		for _, value := range balances {
 			r := shared.Obj(value)
-			if _, err := tx.Exec("INSERT INTO quota_snapshots(account_id,ts,bucket_id,entitlement_id,meter,total_units,used_units,remaining_units,expires_at) VALUES(?,?,?,?,?,?,?,?,?)", id, now, r["bucket_id"], r["entitlement_id"], r["meter"], r["total_units"], r["used_units"], r["remaining_units"], r["expires_at"]); err != nil {
+			expiry := accountdata.SecondsMS(shared.First(r["expires_at"], r["period_end"]))
+			if _, err := tx.Exec("INSERT INTO quota_snapshots(account_id,ts,bucket_id,entitlement_id,meter,total_units,used_units,remaining_units,expires_at) VALUES(?,?,?,?,?,?,?,?,?)", id, now, r["bucket_id"], r["entitlement_id"], r["meter"], r["total_units"], r["used_units"], r["remaining_units"], expiry); err != nil {
 				return err
 			}
 		}
@@ -338,7 +305,7 @@ func (a *App) saveBalanceSnapshot(id string, balances []any) error {
 			return err
 		}
 	}
-	a.balances.snapshots[id] = balanceSnapshotState{fingerprint: fingerprint, at: now}
+	a.balances.snapshots[id] = balanceSnapshotState{buckets: buckets, at: now}
 	return nil
 }
 
@@ -360,26 +327,36 @@ func (a *App) startBalanceSnapshotCleanup() {
 	})
 }
 
-func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M) (shared.M, error) {
+func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M, jwt string) (shared.M, error) {
 	select {
 	case a.balances.slots <- struct{}{}:
 		defer func() { <-a.balances.slots }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	t := a.accountTokens(r, "zcode_jwt")
-	if accountdata.LoginJWTExpired(t) {
+	if accountdata.LoginJWTExpiredAt(accountdata.JwtExpiresAt(jwt), shared.NowMS()) {
 		return shared.M{"ok": false, "authFailed": true, "httpStatus": 401, "failure_kind": "auth", "error_code": "login_expired", "reason": "ZCode 登录已过期，请重新授权"}, nil
 	}
-	res, e := a.api(ctx, r, "GET", "/api/v1/zcode-plan/billing/balance?app_version="+a.zcodeVersion(), t["zcode_jwt"], nil, shared.M{"X-Device-Mid": r["device_mid"], "X-Request-Id": shared.UUID()}, a.jar(shared.Str(r["id"])))
+	// Only the flight leader checks after waiting for a slot. Do not send a
+	// request with credentials that were replaced or disabled while queued.
+	var current bool
+	const available = `SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND status<>'disabled'
+		AND enc_tokens=? AND device_mid=? AND proxy_url IS ?)`
+	if err := a.db.QueryRowContext(ctx, available, r["id"], r["enc_tokens"], r["device_mid"], r["proxy_url"]).Scan(&current); err != nil {
+		return nil, a.databaseReadError(ctx, err)
+	}
+	if !current {
+		return nil, balanceContextChanged()
+	}
+	res, e := a.api(ctx, r, "GET", "/api/v1/zcode-plan/billing/balance?app_version="+a.zcodeVersion(), jwt, nil, shared.M{"X-Device-Mid": r["device_mid"], "X-Request-Id": shared.UUID()}, a.jar(shared.Str(r["id"])))
 	if e != nil {
 		return nil, e
 	}
 	server := shared.NowMS()
-	if d, e := time.Parse(time.RFC1123, res.Header.Get("Date")); e == nil {
+	if d, e := http.ParseTime(res.Header.Get("Date")); e == nil {
 		server = d.UnixMilli()
 	}
-	data := shared.Obj(res.JSON["data"])
+	data := accountdata.BalancePayload(res.JSON)
 	if shared.Truth(data["server_time"]) {
 		server = shared.Integer(data["server_time"]) * 1000
 	}
@@ -392,7 +369,6 @@ func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M) (shared.M, e
 		return out, nil
 	}
 	plans := shared.Arr(data["plans"])
-	active := map[string]bool{}
 	for _, v := range plans {
 		p := shared.Obj(v)
 		if !accountdata.PlanActiveAt(p, server) {
@@ -401,15 +377,15 @@ func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M) (shared.M, e
 			}
 			continue
 		}
-		active[shared.Str(shared.First(p["user_plan_id"], p["plan_id"]))] = true
 		if out["card"] == nil && (strings.Contains(shared.Lower(p["plan_id"]), "start-plan") || strings.Contains(shared.Lower(p["name"]), "start plan") || strings.Contains(shared.Lower(p["name"]), "start-plan")) {
 			out["card"] = shared.M{"userPlanId": p["user_plan_id"], "planId": p["plan_id"], "name": p["name"], "status": p["status"], "startedAt": accountdata.SecondsMS(p["starts_at"]), "endsAt": accountdata.SecondsMS(p["ends_at"])}
 		}
 	}
 	balances, caps := []any{}, []any{}
-	for _, v := range shared.Arr(data["balances"]) {
+	snapshots := accountdata.SnapshotBalances(data, server)
+	for _, v := range snapshots {
 		b := shared.Obj(v)
-		if shared.Truth(b["user_plan_id"]) && !active[shared.Str(b["user_plan_id"])] {
+		if !accountdata.BucketActiveAt(b, server) {
 			continue
 		}
 		balances = append(balances, b)
@@ -420,6 +396,7 @@ func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M) (shared.M, e
 		}
 	}
 	out["plans"], out["balances"], out["capabilities"] = plans, balances, caps
+	out["_snapshot_balances"] = snapshots
 	return out, nil
 }
 
@@ -430,30 +407,21 @@ func (a *App) applyBalance(r, b shared.M) (string, error) {
 	id := shared.Str(r["id"])
 	a.balances.applyMu.Lock()
 	defer a.balances.applyMu.Unlock()
+	// Another waiter committed this result. Deletion drops the sequence,
+	// and credential, route and quota changes invalidate its generation.
+	if a.balances.alreadyAppliedLocked(id, b) && a.canApplyBalanceLocked(r, b) {
+		return "active", nil
+	}
 	r, err := a.accountForUpdateLocked(r, b)
 	if err != nil {
 		return shared.Str(r["status"]), err
 	}
 	checkedAt := shared.NowMS()
-	fields := shared.M{"status": "active", "zcode_jwt_last_ok_at": checkedAt, "last_ok_at": checkedAt, "fail_streak": 0, "last_error": nil, "capabilities": b["capabilities"], "last_balance": b["raw"], "card_expires_at": nil}
+	fields := shared.M{"status": "active", "zcode_jwt_last_ok_at": checkedAt, "last_ok_at": checkedAt, "fail_streak": int64(0), "last_error": nil, "capabilities": b["capabilities"], "last_balance": b["raw"], "card_expires_at": nil}
 	if c := shared.Obj(b["card"]); len(c) > 0 {
 		fields["card_started_at"], fields["card_expires_at"] = c["startedAt"], c["endsAt"]
 	}
-	changed := balancePayloadFingerprint(shared.Parse(r["last_balance"], nil)) != balancePayloadFingerprint(b["raw"])
-	for key, value := range fields {
-		if changed {
-			break
-		}
-		if key == "last_balance" || key == "last_ok_at" || key == "zcode_jwt_last_ok_at" {
-			continue
-		}
-		previous := r[key]
-		if key == "capabilities" {
-			previous = shared.Parse(previous, []any{})
-		}
-		changed = shared.JSON(previous) != shared.JSON(value)
-	}
-	if changed || checkedAt-shared.Integer(r["last_ok_at"]) >= balanceSnapshotBaseline.Milliseconds() {
+	if balanceNeedsWrite(r, fields, checkedAt) {
 		if err := a.persistAccountFields(id, fields); err != nil {
 			return shared.Str(r["status"]), err
 		}
@@ -462,13 +430,13 @@ func (a *App) applyBalance(r, b shared.M) (string, error) {
 	a.mu.Lock()
 	availabilityChanged := false
 	if s := a.states[id]; s != nil && (s.QuotaExhausted || len(s.exhaustedModels) > 0) {
-		data, now := accountdata.BalancePayload(b["raw"]), shared.NowMS()
-		if accountdata.RemainingBalance(data, now) > 0 {
+		live := accountdata.LiveBalances(accountdata.BalancePayload(b["raw"]), checkedAt)
+		if s.QuotaExhausted && accountdata.RemainingInBuckets(live, "") > 0 {
 			availabilityChanged = s.QuotaExhausted
 			s.QuotaExhausted = false
 		}
 		for model := range s.exhaustedModels {
-			if accountdata.RemainingForModel(data, model, now) > 0 {
+			if accountdata.RemainingInBuckets(live, model) > 0 {
 				delete(s.exhaustedModels, model)
 				availabilityChanged = true
 			}
@@ -476,11 +444,11 @@ func (a *App) applyBalance(r, b shared.M) (string, error) {
 	}
 	// Persisted eligibility changes already notify through persistAccountFields.
 	if availabilityChanged {
-		a.notifyAvailableLocked()
+		a.notifyAvailable()
 	}
 	a.mu.Unlock()
 	a.reconcileBalanceClaims(r, b)
-	if err := a.saveBalanceSnapshot(id, shared.Arr(b["balances"])); err != nil {
+	if err := a.saveBalanceSnapshot(id, shared.Arr(b["_snapshot_balances"])); err != nil {
 		a.log.Printf("余额快照保存失败: %v", err)
 	}
 	return "active", nil

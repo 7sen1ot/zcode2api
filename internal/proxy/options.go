@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -11,17 +12,13 @@ import (
 )
 
 func ProxyDefaults() shared.M {
-	return shared.M{"enabled": false, "rotation_enabled": false, "rotation_interval_sec": 0, "source": "manual", "urls": []any{}, "subscription_url": "", "subscription_filter": "", "preferred_node": "", "mihomo_path": "mihomo", "refresh_interval_sec": 3600}
+	return shared.M{"enabled": false, "source": "manual", "urls": []any{}, "subscription_url": "", "subscription_filter": "", "preferred_node": "", "mihomo_path": "mihomo", "refresh_interval_sec": 3600}
 }
 
-func ValidateOutboundProxyFields(value any) error {
-	options, ok := value.(map[string]any)
-	if !ok {
-		return fmt.Errorf("outbound_proxy 必须为配置对象")
-	}
+func ValidateOutboundProxyFields(options shared.M) error {
 	for key, value := range options {
 		switch key {
-		case "enabled", "rotation_enabled":
+		case "enabled":
 			if _, ok := value.(bool); !ok {
 				return fmt.Errorf("outbound_proxy.%s 必须为布尔值", key)
 			}
@@ -56,8 +53,10 @@ func ValidateOutboundProxyFields(value any) error {
 			if !ok || len(pattern) > 512 {
 				return fmt.Errorf("节点筛选表达式过长或格式无效")
 			}
-			if _, err := regexp.Compile(pattern); err != nil {
-				return fmt.Errorf("节点筛选须为有效的正则表达式")
+			if pattern != "" {
+				if _, err := regexp.Compile(pattern); err != nil {
+					return fmt.Errorf("节点筛选须为有效的正则表达式")
+				}
 			}
 		case "preferred_node":
 			identity, ok := value.(string)
@@ -69,13 +68,9 @@ func ValidateOutboundProxyFields(value any) error {
 			if !ok || strings.TrimSpace(path) == "" || strings.ContainsAny(path, "\r\n\x00") {
 				return fmt.Errorf("Mihomo 可执行文件路径无效")
 			}
-		case "refresh_interval_sec", "rotation_interval_sec":
-			minimum, label := int64(60), "订阅刷新间隔"
-			if key == "rotation_interval_sec" {
-				minimum, label = 0, "代理轮换间隔"
-			}
-			if !shared.IntegerInRange(value, minimum, 86400) {
-				return fmt.Errorf("%s须为 %d 到 86400 的整数秒", label, minimum)
+		case "refresh_interval_sec":
+			if !shared.IntegerInRange(value, 60, 86400) {
+				return fmt.Errorf("订阅刷新间隔须为 60 到 86400 的整数秒")
 			}
 		default:
 			return fmt.Errorf("未知代理设置 outbound_proxy.%s", key)
@@ -84,20 +79,30 @@ func ValidateOutboundProxyFields(value any) error {
 	return nil
 }
 
-func ValidateOutboundProxy(value any) error {
-	if err := ValidateOutboundProxyFields(value); err != nil {
-		return err
+// Resolve the complete draft before checking it. Older consoles can still send
+// retired rotation fields, which must not affect the active route.
+func ResolveOutboundProxy(base shared.M, value any) (shared.M, error) {
+	changes, ok := value.(shared.M)
+	if !ok {
+		return nil, fmt.Errorf("outbound_proxy 必须为配置对象")
 	}
-	options := shared.Merge(ProxyDefaults(), shared.Obj(value))
-	if shared.Truth(options["enabled"]) {
+	options := ProxyDefaults()
+	maps.Copy(options, base)
+	maps.Copy(options, changes)
+	delete(options, "rotation_enabled")
+	delete(options, "rotation_interval_sec")
+	if err := ValidateOutboundProxyFields(options); err != nil {
+		return nil, err
+	}
+	if options["enabled"] == true {
 		if options["source"] == "manual" && len(shared.Arr(options["urls"])) == 0 {
-			return fmt.Errorf("启用代理时至少填写一个 HTTP/HTTPS 代理地址")
+			return nil, fmt.Errorf("启用代理时至少填写一个 HTTP/HTTPS 代理地址")
 		}
 		if options["source"] == "subscription" && shared.Str(options["subscription_url"]) == "" {
-			return fmt.Errorf("启用订阅代理时须填写订阅地址")
+			return nil, fmt.Errorf("启用订阅代理时须填写订阅地址")
 		}
 	}
-	return nil
+	return options, nil
 }
 
 func ValidProxy(s string) bool {

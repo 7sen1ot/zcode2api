@@ -30,12 +30,15 @@ func (a *App) publicAccount(r shared.M) shared.M {
 	return m
 }
 
-func (a *App) accountOverview(ctx context.Context, now int64) shared.M {
+func (a *App) accountOverview(ctx context.Context, now int64) (shared.M, error) {
+	rows, err := a.queryRows(ctx, "SELECT status,last_balance,capabilities FROM accounts")
+	if err != nil {
+		return nil, err
+	}
 	var remaining float64
 	byModel := make(map[string]float64)
 	models := wire.SupportedModels()
 	active := 0
-	rows := a.rowsContext(ctx, "SELECT status,last_balance,capabilities FROM accounts")
 	for _, v := range rows {
 		r := shared.Obj(v)
 		if shared.Str(r["status"]) == "active" {
@@ -55,13 +58,17 @@ func (a *App) accountOverview(ctx context.Context, now int64) shared.M {
 			}
 		}
 	}
-	return shared.M{"count": len(rows), "activeCount": active, "totalRemaining": remaining, "remainingByModel": byModel}
+	return shared.M{"count": len(rows), "activeCount": active, "totalRemaining": remaining, "remainingByModel": byModel}, nil
 }
 
 func (a *App) summary(ctx context.Context) (shared.M, error) {
 	now := shared.NowMS()
+	changes, err := a.queryRows(ctx, "SELECT account_id,SUM(delta) n FROM (SELECT account_id,MAX(0,MAX(used_units)-MIN(used_units)) delta FROM quota_snapshots WHERE ts>=? GROUP BY account_id,bucket_id) GROUP BY account_id", now-86400000)
+	if err != nil {
+		return nil, err
+	}
 	deltas := map[string]any{}
-	for _, v := range a.rowsContext(ctx, "SELECT account_id,SUM(delta) n FROM (SELECT account_id,MAX(0,MAX(used_units)-MIN(used_units)) delta FROM quota_snapshots WHERE ts>=? GROUP BY account_id,bucket_id) GROUP BY account_id", now-86400000) {
+	for _, v := range changes {
 		r := shared.Obj(v)
 		deltas[shared.Str(r["account_id"])] = r["n"]
 	}

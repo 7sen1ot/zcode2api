@@ -33,7 +33,7 @@ func captchaOperationTimeout(options shared.M) time.Duration {
 }
 
 type claimBrowserProcess struct {
-	key     string
+	key     browserRuntimePaths
 	input   io.WriteCloser
 	replies chan shared.M
 	done    chan struct{}
@@ -86,8 +86,10 @@ func (a *App) acquireClaimCaptchaSlot(ctx context.Context) (func(), bool) {
 	}
 }
 
-func browserRuntimeKey(options shared.M) string {
-	return shared.JSON([]any{options["node_path"], options["playwright_path"], options["browser_path"]})
+type browserRuntimePaths struct{ node, playwright, browser string }
+
+func browserRuntimeKey(options shared.M) browserRuntimePaths {
+	return browserRuntimePaths{shared.Str(options["node_path"]), shared.Str(options["playwright_path"]), shared.Str(options["browser_path"])}
 }
 
 func (a *App) browserParameters(options shared.M) shared.M {
@@ -152,7 +154,7 @@ func (a *App) runBrowserCaptcha(ctx context.Context, options, parameters shared.
 				return nil, ctx.Err()
 			}
 		}
-		manager.process, err = a.startClaimBrowser(options, key)
+		manager.process, err = a.startClaimBrowser(key)
 		if err != nil {
 			manager.mu.Unlock()
 			return nil, err
@@ -195,8 +197,8 @@ func (a *App) runBrowserCaptcha(ctx context.Context, options, parameters shared.
 	}
 }
 
-func (a *App) startClaimBrowser(options shared.M, key string) (*claimBrowserProcess, error) {
-	node, err := a.resolveCaptchaNode(shared.Str(options["node_path"]))
+func (a *App) startClaimBrowser(key browserRuntimePaths) (*claimBrowserProcess, error) {
+	node, err := a.resolveCaptchaNode(key.node)
 	if err != nil {
 		return nil, err
 	}

@@ -31,11 +31,12 @@ process.stdout.write(JSON.stringify(result));
 `
 
 func (a *App) cachedCaptchaRuntimeStatus(parent context.Context, options shared.M) shared.M {
-	return a.captchaRuntimeCache.load(browserRuntimeKey(options), func() (shared.M, bool) {
+	return a.captchaRuntimeCache.load(parent, browserRuntimeKey(options), func() (shared.M, bool) {
 		result := a.captchaRuntimeStatus(parent, options)
 		node := shared.Obj(result["node"])
-		// Canceled or failed probe processes must remain retryable.
-		return result, parent.Err() == nil && (!shared.Truth(node["installed"]) || node["version"] != nil)
+		// Only cache completed Node probes. A missing executable may be
+		// installed manually between visits to the settings page.
+		return result, parent.Err() == nil && node["version"] != nil
 	})
 }
 

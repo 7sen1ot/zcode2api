@@ -23,7 +23,9 @@ import (
 
 type App struct {
 	db                    *sql.DB
-	data, secret          string
+	data                  string
+	credentials, apiKeys  *accountdata.CredentialCipher
+	adminSessionHash      string
 	root                  string
 	version               string
 	log                   *log.Logger
@@ -31,17 +33,20 @@ type App struct {
 	web                   fs.FS
 	configMu              sync.RWMutex
 	cfg, overrides        shared.M // Effective settings and persisted overrides are published together.
+	balanceVersion        uint64
 	mu                    sync.Mutex
 	states                map[string]*accountState
 	upstreamCooldowns     map[string]*upstreamCooldown
-	cooldownEpochs        map[string]uint64
+	cooldownEpochs        map[string]cooldownEpoch
 	cooldownGeneration    uint64
+	cooldownWrites        cooldownWrites
 	available             chan struct{}
 	scheduleMu            sync.Mutex
 	waiters               []*accountWaiter
 	sticky                stickyAccounts
 	responses             responseStore
 	clients               map[upstreamClientKey]*http.Client
+	jarsMu                sync.Mutex
 	jars                  map[string]*diskJar
 	claimLocks            map[string]bool
 	claimBatchMu          sync.Mutex
@@ -53,7 +58,7 @@ type App struct {
 	flowLocks             map[string]bool
 	localImportMu         sync.Mutex
 	credentialMu          sync.Mutex
-	businessRefreshes     map[string]*businessTokenFlight
+	businessRefreshes     map[businessRefreshKey]*businessTokenFlight
 	reauth                map[string]int64
 	pollDue               map[string]int64
 	polling               map[string]bool
@@ -77,7 +82,6 @@ type App struct {
 	proxyHealthReschedule chan struct{}
 	mihomoInstallMu       sync.Mutex
 	captchaRuntimeCache   dependencyStatusCache
-	mihomoStatusCache     dependencyStatusCache
 	updates               updateManager
 	registration          registrationManager
 }
@@ -90,6 +94,17 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 	secret, e := accountdata.LoadSecret(data)
 	if e != nil {
 		return nil, e
+	}
+	credentials, e := accountdata.NewCredentialCipher(secret)
+	if e != nil {
+		return nil, e
+	}
+	var apiKeys *accountdata.CredentialCipher
+	if secret != "" {
+		apiKeys, e = accountdata.NewCredentialCipher(apiKeyEncryptionKey(secret))
+		if e != nil {
+			return nil, e
+		}
 	}
 	d, e := storage.Open(data)
 	if e != nil {
@@ -105,7 +120,8 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 	a := &App{
 		db:                    d,
 		data:                  data,
-		secret:                secret,
+		credentials:           credentials,
+		apiKeys:               apiKeys,
 		root:                  root,
 		version:               buildVersion,
 		log:                   log.New(out, "", log.LstdFlags),
@@ -116,6 +132,7 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 		cancel:                cancel,
 		origin:                "https://zcode.z.ai",
 		states:                make(map[string]*accountState),
+		available:             make(chan struct{}, 1),
 		clients:               make(map[upstreamClientKey]*http.Client),
 		jars:                  make(map[string]*diskJar),
 		claimLocks:            make(map[string]bool),
@@ -128,14 +145,21 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 		pollWake:              make(chan struct{}, 1),
 		usageLogCleanupWake:   make(chan struct{}, 1),
 		proxyHealthReschedule: make(chan struct{}, 1),
+		balances: balanceManager{
+			slots:       make(chan struct{}, settings.AccountOperationConcurrency),
+			flights:     make(map[balanceKey]*balanceFlight),
+			generations: make(map[string]uint64),
+			applied:     make(map[string]uint64),
+			snapshots:   make(map[string]balanceSnapshotState),
+		},
 	}
-	a.balances.slots = make(chan struct{}, settings.AccountOperationConcurrency)
 	for _, initialize := range []func() error{a.loadConfigOverrides, a.ensureGroups, a.restoreProxyState, a.restoreUpstreamCooldowns} {
 		if e = initialize(); e != nil {
 			a.Close()
 			return nil, e
 		}
 	}
+	a.adminSessionHash = adminCredentialHash(secret, shared.Str(a.cfg["admin_password"]))
 	a.background(a.runAccountQueue)
 	return a, nil
 }

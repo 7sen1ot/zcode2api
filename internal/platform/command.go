@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -28,6 +29,16 @@ func ResolveExecutable(root, binary string, fallbacks ...string) (string, error)
 		return "", err
 	}
 	return filepath.Abs(resolved)
+}
+
+// Optional Python modules have separate virtual environments. Only the
+// default lookup may fall back to an interpreter on PATH.
+func DefaultPython(root, module string) (string, error) {
+	binary := filepath.Join(module, ".venv", "bin", "python")
+	if runtime.GOOS == "windows" {
+		binary = filepath.Join(module, ".venv", "Scripts", "python.exe")
+	}
+	return ResolveExecutable(root, binary, "python3", "python")
 }
 
 func NewJSONCommand(ctx context.Context, binary string, input shared.M, args ...string) (*exec.Cmd, *limitedProcessOutput) {

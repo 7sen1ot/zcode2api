@@ -50,6 +50,7 @@ func (s captchaTicketScope) matchesCooldown(key string) bool {
 
 // Only browser session data is cached. Each claim obtains its own ticket.
 type captchaRuntimeSession struct {
+	key          string
 	scope        captchaTicketScope
 	runtimeState shared.M
 	lastUsed     time.Time
@@ -75,12 +76,17 @@ func (a *App) captchaScope(ctx context.Context, account shared.M, purpose string
 	if failure != nil {
 		return captchaTicketScope{}, failure
 	}
-	scope := captchaTicketScope{sceneKey: a.captchaSceneKey(ctx), accountID: shared.Str(account["id"]), accountVersion: captchasdk.CaptchaCredentialVersion(account, token), purpose: purpose, guard: a.captchaRequestScope(ctx, account, scene), accountDevice: a.upstreamScope(ctx, account, a.origin, true).device}
+	base := a.upstreamScope(ctx, account, a.origin, true)
+	scope := captchaTicketScope{
+		sceneKey: a.captchaSceneKey(ctx), accountID: shared.Str(account["id"]), purpose: purpose,
+		accountVersion: captchasdk.CaptchaCredentialVersion(account, token),
+		guard:          a.captchaRequestScope(base, scene), accountDevice: base.device,
+	}
 	scope.route, scope.pooled = ctx.Value(routing.ProxySelectionKey{}).(routing.ProxySelection)
 	a.captcha.mu.Lock()
 	current := a.captcha.scenes[scope.sceneKey]
 	scope.generation = current.Generation
-	valid := current.Generation != 0 && current.Loading == nil && shared.JSON(current.Value) == shared.JSON(scene)
+	valid := current.Generation != 0 && current.Loading == nil && sameOptions(current.Value, scene)
 	a.captcha.mu.Unlock()
 	if !valid {
 		return captchaTicketScope{}, captchasdk.CaptchaScopeChanged()
@@ -112,13 +118,13 @@ func (a *App) checkCaptchaScope(ctx context.Context, scope captchaTicketScope) *
 }
 
 func (a *App) captchaSession(scope captchaTicketScope) *captchaRuntimeSession {
+	key := scope.key()
 	a.captcha.mu.Lock()
 	defer a.captcha.mu.Unlock()
 	if a.captcha.sessions == nil {
 		a.captcha.sessions = map[string]*captchaRuntimeSession{}
 	}
 	sessions := a.captcha.sessions
-	key := scope.key()
 	if session := sessions[key]; session != nil {
 		session.lastUsed = time.Now()
 		return session
@@ -137,7 +143,7 @@ func (a *App) captchaSession(scope captchaTicketScope) *captchaRuntimeSession {
 		}
 		delete(sessions, oldest)
 	}
-	session := &captchaRuntimeSession{scope: scope, lastUsed: time.Now()}
+	session := &captchaRuntimeSession{key: key, scope: scope, lastUsed: time.Now()}
 	sessions[key] = session
 	return session
 }
@@ -156,7 +162,7 @@ func (a *App) rejectCaptchaTicket(ticket captchaTicket) {
 	}
 	a.captcha.mu.Lock()
 	defer a.captcha.mu.Unlock()
-	key := ticket.session.scope.key()
+	key := ticket.session.key
 	if a.captcha.sessions[key] == ticket.session {
 		delete(a.captcha.sessions, key)
 	}
@@ -175,8 +181,8 @@ func (a *App) invalidateCaptchaSessions(cooldownKey string) {
 func (a *App) captchaScopeCooling(scope captchaTicketScope) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for key := range a.upstreamCooldowns {
-		if scope.matchesCooldown(key) {
+	for _, key := range []string{scope.guard.account, scope.guard.exit, scope.guard.device, scope.guard.verification, scope.accountDevice} {
+		if key != "" && a.upstreamCooldowns[key] != nil {
 			return true
 		}
 	}

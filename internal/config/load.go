@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,49 +80,24 @@ func migrateTemplateSettings(cfg shared.M) {
 }
 
 func mergeConfig(base, over shared.M) shared.M {
-	out := shared.Clone(base)
+	return mergeKnownFields(base, base, over)
+}
+
+// The override map can be sparse. Resolve known keys against the effective
+// configuration without persisting inherited values alongside the edits.
+func mergeKnownFields(base, schema, over shared.M) shared.M {
+	out := maps.Clone(base)
 	for k, v := range over {
-		current, known := base[k]
+		current, known := schema[k]
 		if !known {
 			continue
 		}
-		if k == "aliases" {
-			v = modelAliases(shared.Obj(v))
-		} else if nested, ok := current.(shared.M); ok {
+		if nested, ok := current.(shared.M); ok && k != "aliases" {
 			if fields, ok := v.(shared.M); ok {
-				v = mergeConfig(nested, fields)
+				v = mergeKnownFields(shared.Obj(base[k]), nested, fields)
 			}
 		}
 		out[k] = v
-	}
-	return out
-}
-
-func mergeOverride(key string, current, override any) any {
-	switch key {
-	case "aliases":
-		return modelAliases(shared.Obj(override))
-	case "http", "retry", "outbound_proxy":
-		return mergeConfig(shared.Obj(current), shared.Obj(override))
-	default:
-		return override
-	}
-}
-
-// Drop retired persisted settings while preserving sparse overrides and aliases.
-func knownConfig(base, over shared.M) shared.M {
-	out := shared.M{}
-	for key, value := range over {
-		field, exists := base[key]
-		if !exists {
-			continue
-		}
-		if key == "aliases" {
-			value = modelAliases(shared.Obj(value))
-		} else if nested, ok := field.(map[string]any); ok {
-			value = knownConfig(nested, shared.Obj(value))
-		}
-		out[key] = value
 	}
 	return out
 }
@@ -141,27 +117,44 @@ func normalizeStartupSettings(values shared.M) {
 	if n, ok := shared.ExactInteger(values["poll_concurrency"]); ok && n > AccountOperationConcurrency {
 		values["poll_concurrency"] = AccountOperationConcurrency
 	}
-	http := shared.Obj(values["http"])
-	captcha := shared.Obj(http["captcha"])
-	for key, value := range captcha {
-		if captchasdk.ValidateCaptchaOptions(shared.M{key: value}) != nil {
-			delete(captcha, key)
-		}
-	}
-	for key, value := range http {
-		if ValidateSettings(shared.M{"http": shared.M{key: value}}) != nil {
-			delete(http, key)
-		}
-	}
-	normalizeRetry(shared.Obj(values["retry"]))
 	for key, value := range values {
-		// Aliases are filtered individually by modelAliases. Proxy errors must
-		// remain visible to routing instead of silently allowing direct access.
-		if key == "aliases" || key == "outbound_proxy" {
-			continue
+		switch key {
+		case "aliases":
+			values[key] = modelAliases(shared.Obj(value))
+		case "outbound_proxy":
+			// A malformed section leaves the enable switch unknown. Keep the
+			// inherited fields and require an explicit switch to repair the route.
+			if _, ok := value.(shared.M); !ok {
+				values[key] = shared.M{"enabled": nil}
+			}
+		case "http":
+			if fields, ok := value.(shared.M); ok {
+				normalizeHTTP(fields)
+			} else {
+				delete(values, key)
+			}
+		case "retry":
+			if fields, ok := value.(shared.M); ok {
+				normalizeRetry(fields)
+			} else {
+				delete(values, key)
+			}
+		default:
+			if validateSetting(key, value) != nil {
+				delete(values, key)
+			}
 		}
-		if ValidateSettings(shared.M{key: value}) != nil {
-			delete(values, key)
+	}
+}
+
+func normalizeHTTP(fields shared.M) {
+	for name, value := range fields {
+		if options, ok := value.(shared.M); name == "captcha" && ok {
+			maps.DeleteFunc(options, func(k string, v any) bool {
+				return captchasdk.ValidateCaptchaOptions(shared.M{k: v}) != nil
+			})
+		} else if validateHTTPField(name, value) != nil {
+			delete(fields, name)
 		}
 	}
 }
@@ -176,43 +169,45 @@ func normalizeRetry(retry shared.M) {
 
 // ResolveStartupConfig returns the effective settings and the sparse overrides
 // to persist, so future changes to file defaults still take effect.
-func ResolveStartupConfig(base, saved, legacyRetry shared.M, migrateBalancePoll bool) (shared.M, shared.M) {
-	cfg := shared.Clone(base)
-	clean := knownConfig(cfg, saved)
+func ResolveStartupConfig(base, saved, legacyRetry shared.M) (shared.M, shared.M) {
+	clean := mergeKnownFields(shared.M{}, base, saved)
 	normalizeStartupSettings(clean)
 	// The legacy retry row takes precedence only for fields it supplied.
-	retry := knownConfig(shared.Obj(cfg["retry"]), legacyRetry)
+	retry := mergeKnownFields(shared.M{}, shared.Obj(base["retry"]), legacyRetry)
 	normalizeRetry(retry)
 	if len(retry) > 0 {
 		clean["retry"] = shared.Merge(shared.Obj(clean["retry"]), retry)
 	}
-	for k, v := range clean {
-		cfg[k] = mergeOverride(k, cfg[k], v)
-	}
-	// Migrate the previous five-second default once. Preserve custom intervals
-	// and allow later explicit edits, including opting back into five seconds.
-	if migrateBalancePoll && shared.Num(cfg["poll_interval_sec"]) == 5 {
-		cfg["poll_interval_sec"] = DefaultBalancePollInterval
-		clean["poll_interval_sec"] = DefaultBalancePollInterval
-	}
-	return cfg, clean
+	return mergeConfig(base, clean), clean
 }
 
 // MergeSettingsUpdate applies validated console edits and checks the resulting
-// configuration. Edited nested settings are persisted with their merged values.
+// configuration. Alias edits replace the mapping as a whole.
 func MergeSettingsUpdate(current, overrides, changes shared.M) (shared.M, shared.M, error) {
-	next, saved := shared.Clone(current), shared.Clone(overrides)
+	// Published settings are immutable. Copy only the edited branches.
+	next, saved := maps.Clone(current), maps.Clone(overrides)
 	for key := range strings.FieldsSeq(EditableSettings) {
-		if value, present := changes[key]; present {
-			next[key] = mergeOverride(key, next[key], value)
-			saved[key] = next[key]
+		value, present := changes[key]
+		if !present {
+			continue
 		}
-	}
-	if _, err := wire.NewSystemTemplate(shared.Str(next["zcode_template_mode"]), shared.Str(next["zcode_subagent_template"])); err != nil {
-		return nil, nil, err
-	}
-	if err := routing.ValidateOutboundProxy(next["outbound_proxy"]); err != nil {
-		return nil, nil, err
+		switch key {
+		case "outbound_proxy":
+			options, err := routing.ResolveOutboundProxy(shared.Obj(current[key]), value)
+			if err != nil {
+				return nil, nil, err
+			}
+			next[key] = options
+			saved[key] = mergeKnownFields(shared.Obj(saved[key]), options, shared.Obj(value))
+		case "http", "retry":
+			next[key] = mergeConfig(shared.Obj(current[key]), shared.Obj(value))
+			saved[key] = mergeKnownFields(shared.Obj(saved[key]), shared.Obj(current[key]), shared.Obj(value))
+		case "aliases":
+			next[key] = modelAliases(shared.Obj(value))
+			saved[key] = next[key]
+		default:
+			next[key], saved[key] = value, value
+		}
 	}
 	return next, saved, nil
 }
@@ -222,7 +217,7 @@ func Load(root, data string) (shared.M, error) {
 	b, e := os.ReadFile(filepath.Join(root, "config.json"))
 	if e == nil {
 		var c shared.M
-		if e = json.Unmarshal(b, &c); e != nil {
+		if e = json.Unmarshal(shared.TrimJSONBOM(b), &c); e != nil {
 			return nil, fmt.Errorf("config.json 解析失败: %w", e)
 		}
 		normalizeStartupSettings(c)

@@ -3,7 +3,6 @@ package proxy
 import (
 	"encoding/base64"
 	"fmt"
-	"maps"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -13,14 +12,9 @@ import (
 )
 
 type SubscriptionNode struct {
+	ID     string   `json:"-"`
 	Name   string   `json:"-"`
 	Config shared.M `json:"-"`
-}
-
-func (node SubscriptionNode) Identity() string {
-	config := maps.Clone(shared.Obj(node.Config))
-	delete(config, "name")
-	return shared.JSONHash(config)
 }
 
 func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) {
@@ -40,13 +34,17 @@ func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) 
 		}
 		text = strings.TrimSpace(strings.TrimPrefix(string(decoded), "\ufeff"))
 	}
-	pattern, err := regexp.Compile(filter)
-	if err != nil {
-		return nil, ProxyFailure("proxy_subscription_invalid", "节点筛选表达式无效")
+	var pattern *regexp.Regexp
+	if filter != "" {
+		var err error
+		pattern, err = regexp.Compile(filter)
+		if err != nil {
+			return nil, ProxyFailure("proxy_subscription_invalid", "节点筛选表达式无效")
+		}
 	}
 	seen := map[string]bool{}
 	nodes := []SubscriptionNode{}
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -59,7 +57,7 @@ func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) 
 		if name == "" {
 			name = fmt.Sprintf("节点 %d", len(nodes)+1)
 		}
-		if !pattern.MatchString(name) || strings.ContainsAny(name, "\r\n\x00") {
+		if pattern != nil && !pattern.MatchString(name) || strings.ContainsAny(name, "\r\n\x00") {
 			continue
 		}
 		port := 443
@@ -141,7 +139,7 @@ func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) 
 		identity := shared.JSONHash(config)
 		if !seen[identity] {
 			config["name"] = fmt.Sprintf("node-%d", len(nodes)+1)
-			nodes = append(nodes, SubscriptionNode{name, config})
+			nodes = append(nodes, SubscriptionNode{ID: identity, Name: name, Config: config})
 			seen[identity] = true
 		}
 		if len(nodes) > 64 {

@@ -234,7 +234,7 @@ function waitForClaimPage(signal) {
 }
 
 function claimAccountMarkup(preview, account = {}) {
-  return claimablePlans(preview).map(plan => {
+  return preview.plans.map(plan => {
     const name = account.platform_name || account.label || '当前账号';
     const details = preview.stale ? `显示上次有效结果。${preview.error || ''}` : '';
     const grants = plan.entitlements || [];
@@ -346,7 +346,7 @@ function setupTimeField(main, hooks) {
     if (event.key === 'ArrowUp') next = options[Math.max(0, index - 1)];
     else if (event.key === 'ArrowDown') next = options[Math.min(options.length - 1, index + 1)];
     else if (event.key === 'Home') next = options[0];
-    else if (event.key === 'End') next = options.at(-1);
+    else if (event.key === 'End') next = options[options.length - 1];
     else if (event.key === 'ArrowRight') next = col.nextElementSibling?.querySelector('.selected');
     else if (event.key === 'ArrowLeft') next = col.previousElementSibling?.querySelector('.selected');
     if (next) { event.preventDefault(); next.focus(); }
@@ -372,7 +372,7 @@ function setupTimeField(main, hooks) {
 }
 
 function pageClaims(main) {
-  let previews = [], accounts = [], accountsError = '', batchRunning = false, loading = false, page = 1;
+  let previews = [], accounts = new Map(), accountsError = '', batchRunning = false, loading = false, page = 1;
   let batchStopped = false, batchRemaining = 0;
   let schedule = null, scheduleSaving = false, scheduleError = '';
   let discoveryError = '', loadController;
@@ -390,16 +390,17 @@ function pageClaims(main) {
   const active = () => main.contains(content) && TOKEN === token && !$('#app-view').classList.contains('hidden');
   const visiblePreviews = () => {
     const records = manualClaimResults();
-    return previews.map(preview => ({ ...preview, plans: (preview.plans || []).filter(plan => !records.get(claimJobKey({ account_id: preview.account_id, plan_id: plan.plan_id }))?.ok) }));
+    return previews.map(preview => ({ ...preview, plans: claimablePlans(preview).filter(plan => !records.get(claimJobKey({ account_id: preview.account_id, plan_id: plan.plan_id }))?.ok) }))
+      .filter(preview => preview.plans.length);
   };
-  const jobs = () => visiblePreviews().flatMap(preview => claimablePlans(preview).map(plan => ({ account_id: preview.account_id, plan_id: plan.plan_id })));
-  const accountFor = id => accounts.find(account => account.id === id) || { label: previews.find(preview => preview.account_id === id)?.label };
-  const syncBusy = () => {
+  const jobs = () => visiblePreviews().flatMap(preview => preview.plans.map(plan => ({ account_id: preview.account_id, plan_id: plan.plan_id })));
+  const accountFor = id => accounts.get(id) || { label: previews.find(preview => preview.account_id === id)?.label };
+  const syncBusy = (ready) => {
     if (!active()) return;
     const busy = batchRunning || pendingClaims.size > 0;
     const pendingAccounts = new Set([...pendingClaims.values()].map(entry => entry.job.account_id));
     const results = manualClaimResults();
-    const total = busy ? 0 : jobs().length;
+    const total = busy ? 0 : (ready || visiblePreviews()).reduce((sum, preview) => sum + preview.plans.length, 0);
     const refreshButton = $('#claims-refresh', main);
     refreshButton.disabled = busy || loading || scheduleSaving;
     btnLoading(refreshButton, loading);
@@ -448,7 +449,7 @@ function pageClaims(main) {
   }
   function paint() {
     if (!active()) return;
-    const ready = visiblePreviews().filter(preview => claimablePlans(preview).length);
+    const ready = visiblePreviews();
     const failures = previews.filter(preview => preview.error);
     const pagination = UI.paginate(ready, page, pageSize), { items, pages } = pagination;
     page = pagination.page;
@@ -464,7 +465,7 @@ function pageClaims(main) {
     const pager = $('#claims-pages', main);
     pager.hidden = pages === 1;
     pager.innerHTML = pages > 1 ? `<button type="button" data-claim-page="-1" aria-label="上一页可领取账号" ${page === 1 ? 'disabled' : ''}>‹</button><span>${page} / ${pages}</span><button type="button" data-claim-page="1" aria-label="下一页可领取账号" ${page === pages ? 'disabled' : ''}>›</button>` : '';
-    syncBusy();
+    syncBusy(ready);
   }
   async function load(refresh = false) {
     if (!active() || loading || batchRunning || pendingClaims.size || scheduleSaving) return;
@@ -472,33 +473,22 @@ function pageClaims(main) {
     const controller = new AbortController();
     loadController = controller;
     const current = () => active() && loadController === controller && !controller.signal.aborted;
-    const request = async (path, timeout = 12000) => {
-      const pending = new AbortController();
-      const abort = () => pending.abort();
-      controller.signal.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(abort, timeout);
-      try {
-        return await api(path, { cache: 'no-store', signal: pending.signal });
-      } finally {
-        clearTimeout(timer);
-        controller.signal.removeEventListener('abort', abort);
-      }
-    };
-    const errorMessage = error => ['AbortError', 'TimeoutError'].includes(error.name) ? '查询超时，请刷新重试' : error.message;
+    const request = (path, timeout = 12000) => api(path, { cache: 'no-store', signal: controller.signal, timeout });
+    const errorMessage = error => error.code === 'request_timeout' ? '查询超时，请刷新重试' : error.message;
     const validPreviousPlans = preview => claimablePlans(preview).filter(plan => Number(plan.ends_at) * 1000 > Date.now());
     discoveryError = '';
     loading = true; syncBusy(); content.setAttribute('aria-busy', 'true');
     $('#claims-update', main).textContent = refresh ? '正在查询…' : '正在读取已保存结果…';
     // Account names and schedule settings must not delay card discovery.
-    void request(refresh ? '/api/accounts' : '/api/accounts?view=claims').then(result => {
+    void request('/api/accounts?view=claims' + (refresh ? '&refresh_names=1' : '')).then(result => {
       if (!current()) return;
       if (!Array.isArray(result)) throw new Error('账号信息返回格式无效');
-      accounts = result; accountsError = ''; paint();
+      accounts = new Map(result.map(account => [account.id, account])); accountsError = ''; paint();
     }).catch(error => {
       if (!current()) return;
       accountsError = errorMessage(error); paint();
     });
-    void request('/api/claims/schedule').then(result => {
+    void request('/api/claims/schedule?view=settings').then(result => {
       if (!current() || scheduleSaving) return;
       schedule = result; scheduleError = ''; paintSchedule(); syncBusy();
     }).catch(error => {
@@ -752,7 +742,7 @@ function pageClaims(main) {
       for (const job of queued) {
         let result = { canceled: true };
         if (active() && !batchStopped && !blockedAccounts.has(job.account_id)) {
-          const index = visiblePreviews().filter(preview => claimablePlans(preview).length).findIndex(preview => preview.account_id === job.account_id);
+          const index = visiblePreviews().findIndex(preview => preview.account_id === job.account_id);
           const targetPage = Math.floor(Math.max(0, index) / pageSize) + 1;
           if (targetPage !== page) { page = targetPage; paint(); }
           // Count each attempted account once, regardless of its cards, result or manual fallback.

@@ -11,7 +11,7 @@ type ProxyContextKey struct{}
 
 type ProxyRoute struct{ URL string }
 
-type ProxyEndpoint struct{ URL, Name, ID string }
+type ProxyEndpoint struct{ URL, Name, ID, ExitHash string }
 
 func ManualProxyEndpoints(urls []any) []ProxyEndpoint {
 	endpoints := []ProxyEndpoint{}
@@ -45,6 +45,21 @@ type ProxySelectionKey struct{}
 type ProxySelection struct {
 	Generation uint64 `json:"-"`
 	Identity   string `json:"-"`
+	ExitHash   string `json:"-"`
+}
+
+var directExitHash = shared.Hash("")
+
+// Preserve the persisted cooldown and diagnostic IDs across restarts, even
+// when a managed node gets a different local listening port.
+func ExitHash(ctx context.Context) string {
+	if selection, ok := ctx.Value(ProxySelectionKey{}).(ProxySelection); ok {
+		return selection.ExitHash
+	}
+	if address := SelectedProxy(ctx); address != "" {
+		return shared.Hash(address)
+	}
+	return directExitHash
 }
 
 func SelectedProxy(ctx context.Context) string {

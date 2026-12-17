@@ -74,7 +74,7 @@ func (a *App) claimCaptchaTicket(parent context.Context, account shared.M, purpo
 		return captchaTicket{}, failure
 	}
 	a.captcha.mu.Lock()
-	valid := a.captcha.sessions[scope.key()] == ticket.session
+	valid := a.captcha.sessions[ticket.session.key] == ticket.session
 	a.captcha.mu.Unlock()
 	if !valid {
 		return captchaTicket{}, captchasdk.CaptchaScopeChanged()
@@ -96,7 +96,7 @@ func (a *App) captchaRuntimeParameters(ctx context.Context, options, scene share
 	return shared.M{
 		"origin": a.origin, "scene_id": scene["sceneId"], "region": scene["region"], "prefix": scene["prefix"],
 		"timeout_ms": options["timeout_ms"], "proxy_url": routing.SelectedProxy(ctx),
-		"session_key": scope.key(), "state": state, "cookies": a.jar(scope.accountID).header(),
+		"session_key": session.key, "state": state, "cookies": a.jar(scope.accountID).header(),
 	}, session
 }
 
@@ -138,7 +138,7 @@ func (a *App) mintCaptchaTicket(ctx context.Context, options, scene shared.M, sc
 	// Discard late browser state if this session was invalidated during verification.
 	if state := shared.Obj(result["state"]); ctx.Err() == nil && len(state) > 0 && shared.JSONSize(state) <= 16<<10 && a.captchaScopeCurrent(ctx, scope) {
 		a.captcha.mu.Lock()
-		if a.captcha.sessions[scope.key()] == session {
+		if a.captcha.sessions[session.key] == session {
 			session.runtimeState = shared.Clone(state)
 		}
 		a.captcha.mu.Unlock()
@@ -304,7 +304,7 @@ func (a *App) refreshCaptchaScene(key, proxyURL string) {
 		a.captcha.mu.Lock()
 		// Identity prevents a stale refresh from overwriting a replacement after invalidation.
 		if current := a.captcha.scenes[key]; ctx.Err() == nil && current.Generation == entry.Generation {
-			if shared.JSON(scene) != shared.JSON(current.Value) {
+			if !sameOptions(scene, current.Value) {
 				a.captcha.generation++
 				current.Generation = a.captcha.generation
 				a.dropCaptchaSceneSessionsLocked(key)

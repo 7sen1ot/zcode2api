@@ -3,7 +3,6 @@ package protocol
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -20,6 +19,8 @@ type ToolCatalog struct {
 	Tools                []any
 	ByName               map[string]toolDefinition `json:"-"`
 	byIdentity           map[string]toolDefinition
+	grammars             map[grammarSpec]*toolGrammar
+	grammarPython        string
 	ctx                  context.Context
 	root                 string
 	protocol             string
@@ -61,7 +62,7 @@ func NewToolCatalog(ctx context.Context, root string, value any, protocol string
 				return nil, fault.Invalid("mcp_toolset 需要非空且唯一的 mcp_server_name")
 			}
 			mcpToolsets[server] = true
-			c.Tools = append(c.Tools, maps.Clone(t))
+			c.Tools = append(c.Tools, t)
 			continue
 		}
 		if protocol == "responses" && shared.Str(t["type"]) == "namespace" {
@@ -115,23 +116,23 @@ func (c *ToolCatalog) add(t shared.M, namespace, namespaceDescription string) er
 	if hostedSearch {
 		name, kind = webSearchName, webSearchName
 	}
-	identity := toolIdentity(namespace, name)
-	upstreamName := upstreamToolName(namespace, name)
 	if !toolName.MatchString(name) {
 		return fault.Invalid("工具名称无效")
 	}
+	identity := toolIdentity(namespace, name)
 	if _, exists := c.byIdentity[identity]; exists {
 		return fault.Invalid("工具名称重复：" + identity)
 	}
+	upstreamName := upstreamToolName(namespace, name)
 	if _, exists := c.ByName[upstreamName]; exists {
 		return fault.Invalid("工具映射名称冲突：" + identity)
 	}
 	definition := toolDefinition{Name: name, Namespace: namespace, Kind: kind, UpstreamName: upstreamName}
 	var converted shared.M
 	if c.protocol == "anthropic" {
-		// Schemas and other nested fields remain read-only; only the
-		// converted top-level fields can change.
-		converted = maps.Clone(t)
+		// Native definitions already carry cache_control. Only the catalog's
+		// own slice is reordered or narrowed by tool_choice.
+		converted = t
 	} else if hostedSearch {
 		var err error
 		converted, err = convertWebSearch(t)
@@ -143,23 +144,21 @@ func (c *ToolCatalog) add(t shared.M, namespace, namespaceDescription string) er
 		if namespace != "" {
 			description = strings.TrimSpace("Namespace " + namespace + ": " + namespaceDescription + "\n" + description)
 		}
-		schema := shared.First(f["parameters"], shared.M{"type": "object", "properties": shared.M{}})
+		schema := f["parameters"]
 		if kind == "custom" {
 			schema = shared.M{"type": "object", "properties": shared.M{"input": shared.M{"type": "string", "description": "The exact raw text to pass to the client tool."}}, "required": []any{"input"}, "additionalProperties": false}
 			description += "\nPass the tool's raw text unchanged in the input string."
-			if f["format"] != nil {
-				if _, ok := f["format"].(map[string]any); !ok {
-					return fault.Invalid("custom 工具的 format 必须为对象")
-				}
+			format, ok := f["format"].(shared.M)
+			if f["format"] != nil && !ok {
+				return fault.Invalid("custom 工具的 format 必须为对象")
 			}
-			format := shared.Obj(f["format"])
 			switch shared.Str(format["type"]) {
 			case "", "text":
 			case "grammar":
 				if c.protocol == "chat" {
 					format = shared.Obj(format["grammar"])
 				}
-				grammar, e := newToolGrammar(c.ctx, c.root, format)
+				grammar, e := c.toolGrammar(format)
 				if e != nil {
 					return e
 				}
@@ -168,13 +167,15 @@ func (c *ToolCatalog) add(t shared.M, namespace, namespaceDescription string) er
 			default:
 				return fault.Invalid("不支持的 custom 工具输入格式")
 			}
+		} else if schema == nil {
+			schema = shared.M{"type": "object", "properties": shared.M{}}
 		}
 		converted = shared.M{"name": upstreamName, "description": description, "input_schema": schema}
 		if strict, ok := f["strict"]; ok && kind == "function" {
 			converted["strict"] = strict
 		}
 	}
-	if control := shared.First(f["cache_control"], t["cache_control"]); control != nil {
+	if control := shared.First(f["cache_control"], t["cache_control"]); c.protocol != "anthropic" && control != nil {
 		converted["cache_control"] = control
 	}
 	c.ByName[upstreamName], c.byIdentity[identity] = definition, definition
@@ -190,16 +191,19 @@ func (c *ToolCatalog) historyName(m shared.M) string {
 	return upstreamToolName(namespace, name)
 }
 
-func (c *ToolCatalog) choiceName(choice shared.M) (string, error) {
-	name := shared.Str(shared.First(shared.Obj(choice[shared.Str(choice["type"])])["name"], choice["name"]))
-	identity := toolIdentity(shared.Str(choice["namespace"]), name)
-	if definition, ok := c.byIdentity[identity]; ok && definition.Kind == shared.Str(choice["type"]) {
+func (c *ToolCatalog) choiceName(kind string, choice shared.M) (string, error) {
+	name := shared.Str(shared.First(shared.Obj(choice[kind])["name"], choice["name"]))
+	namespace := shared.Str(choice["namespace"])
+	if definition, ok := c.byIdentity[toolIdentity(namespace, name)]; ok && definition.Kind == kind {
 		return definition.UpstreamName, nil
+	}
+	if namespace != "" {
+		return "", fault.Invalid("tool_choice 未匹配到已声明的工具")
 	}
 	// Some clients select a namespaced tool by its unqualified leaf name.
 	match := ""
 	for _, definition := range c.byIdentity {
-		if definition.Name == name && definition.Kind == shared.Str(choice["type"]) && shared.Str(choice["namespace"]) == "" {
+		if definition.Name == name && definition.Kind == kind {
 			if match != "" {
 				return "", fault.Invalid("tool_choice 工具名称有歧义，请指定 namespace")
 			}
@@ -210,13 +214,6 @@ func (c *ToolCatalog) choiceName(choice shared.M) (string, error) {
 		return "", fault.Invalid("tool_choice 未匹配到已声明的工具")
 	}
 	return match, nil
-}
-
-func (c *ToolCatalog) definition(name string) toolDefinition {
-	if definition, ok := c.ByName[name]; ok {
-		return definition
-	}
-	return toolDefinition{Name: name, Kind: "function", UpstreamName: name}
 }
 
 func (c *ToolCatalog) HasWebSearch() bool {
@@ -230,7 +227,7 @@ func (c *ToolCatalog) ValidateCall(ctx context.Context, name string, arguments a
 	if c.protocol == "anthropic" {
 		return nil
 	}
-	d := c.definition(name)
+	d := c.ByName[name]
 	if d.Kind != "custom" {
 		return nil
 	}
@@ -289,21 +286,4 @@ func (d toolDefinition) incompleteItem(id, callID, partial string) shared.M {
 		item["arguments"] = partial
 	}
 	return item
-}
-
-func (d toolDefinition) completedItem(id, callID string, arguments any) (shared.M, error) {
-	item := d.startItem(id, callID)
-	item["status"] = "completed"
-	if d.Kind == "custom" {
-		input, e := customToolInput(arguments)
-		if e != nil {
-			return nil, e
-		}
-		item["input"] = input
-	} else if s, ok := arguments.(string); ok {
-		item["arguments"] = s
-	} else {
-		item["arguments"] = shared.JSON(arguments)
-	}
-	return item, nil
 }

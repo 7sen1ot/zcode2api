@@ -50,7 +50,8 @@ const Z2ARegistration = (() => {
     const error = $('[data-error]', form), progress = $('progress', form);
     let state = null, known = false, pending = false, closed = false, polling = false;
     let timer = null, readController = null, readVersion = 0, errorSource = '';
-    let resultKey = '', imported = 0, taskId = '', accountsDirty = false;
+    let imported = 0, taskId = '', accountsDirty = false;
+    const details = $('.registration-results', form), list = $('ol', details);
     const lifetime = new AbortController();
 
     function refreshAccounts() {
@@ -90,7 +91,11 @@ const Z2ARegistration = (() => {
     function paint(next) {
       state = next;
       known = true;
-      if (taskId !== state.id) { taskId = state.id; imported = 0; }
+      if (taskId !== state.id) {
+        taskId = state.id;
+        imported = 0;
+        list.replaceChildren();
+      }
       if (Number(state.imported) > imported) { imported = Number(state.imported); accountsDirty = true; }
       const labels = { idle: '尚无注册任务', preparing: '正在准备注册环境', running: '正在后台注册', stopping: '正在停止，等待当前任务退出', done: '注册已完成', cancelled: '注册已停止', failed: '注册已结束，目标未全部完成' };
       $('[data-status]', form).textContent = labels[state.status] || '任务状态待确认';
@@ -104,18 +109,19 @@ const Z2ARegistration = (() => {
         const reason = $('[data-reason]', form);
         reason.textContent = state.reason || '';
         reason.hidden = !state.reason || state.status === 'done';
-        const results = Array.isArray(state.results) ? [...state.results].sort((a, b) => a.index - b.index) : [];
-        const key = JSON.stringify(results);
-        const details = $('.registration-results', form);
-        details.hidden = !results.length;
-        if (key !== resultKey) {
-          resultKey = key;
-          $('ol', details).innerHTML = results.map(result => `<li>
+        // Older servers return the entire append-only list. Skip its rendered prefix.
+        const results = (state.results || []).slice(list.childElementCount - (state.results_offset || 0));
+        for (const result of results.sort((a, b) => a.index - b.index)) {
+          const row = h(`<li data-index="${esc(result.index)}">
             <div class="registration-result-heading"><strong>${clippedText(result.email || `第 ${result.index} 次尝试`)}</strong><span class="${result.exit_code === 0 ? 'ok-text' : 'error'}">${result.exit_code === 0 ? result.imported ? '已入库' : '重复账号，已跳过' : '未完成'}</span></div>
             ${result.error ? `<p class="dialog-intro">${esc(result.error)}</p>` : ''}
             ${result.log_file ? `<button type="button" class="btn registration-log" data-log="${esc(result.log_file)}">${icon('copy', 12)}复制日志路径</button>` : ''}
-          </li>`).join('');
+          </li>`);
+          let before = null;
+          for (let item = list.lastElementChild; item && Number(item.dataset.index) > result.index; item = item.previousElementSibling) before = item;
+          list.insertBefore(row, before);
         }
+        details.hidden = !list.childElementCount;
       }
       syncControls();
       if (!active(state)) refreshAccounts();
@@ -131,7 +137,8 @@ const Z2ARegistration = (() => {
       readController = new AbortController();
       syncControls();
       try {
-        const next = await api(endpoint, { cache: 'no-store', timeout: 15000, signal: readController.signal });
+        const url = taskId ? endpoint + '?' + new URLSearchParams({ task: taskId, after: list.childElementCount }) : endpoint;
+        const next = await api(url, { cache: 'no-store', timeout: 15000, signal: readController.signal });
         if (closed || version !== readVersion) return;
         if (errorSource === 'status') showError('', '');
         paint(next);

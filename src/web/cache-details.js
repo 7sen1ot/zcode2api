@@ -20,9 +20,11 @@ globalThis.Z2ACacheDetails = (() => {
   function detailFields(row, helpers) {
     const { esc, fmtInt } = helpers;
     const fields = [];
-    if (row.status === 'success') {
+    const total = Z2AUI.usageTokens(row.tokens_total, row.tokens_in, row.tokens_out);
+    if (row.status === 'success' || total != null) {
       const u = usage(row);
       fields.push(
+        ['Token 用量', fmtInt(total)],
         ['总输入 Token', fmtInt(row.tokens_in)],
         ['普通输入', fmtInt(u.ordinary)],
         ['缓存读取', fmtInt(row.cache_read)],

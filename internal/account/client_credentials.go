@@ -194,7 +194,7 @@ func LoadClientAccount(ctx context.Context, path, clientType string) (shared.M, 
 		return nil, "", fmt.Errorf("无法读取客户端凭据 %s，请检查路径和文件权限", path)
 	}
 	var record map[string]string
-	if err := json.Unmarshal(data, &record); err != nil || len(record) == 0 {
+	if err := json.Unmarshal(shared.TrimJSONBOM(data), &record); err != nil || len(record) == 0 {
 		return nil, "", fmt.Errorf("客户端凭据文件无效，请选择 ZCode 的 credentials.json")
 	}
 	cipher := clientCredentialCipher{ctx: ctx, path: path, keys: map[string][]byte{}}

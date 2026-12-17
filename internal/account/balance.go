@@ -30,7 +30,22 @@ func PlanActiveAt(plan shared.M, nowMS int64) bool {
 		(!shared.Truth(plan["ends_at"]) || shared.Integer(plan["ends_at"])*1000 > nowMS)
 }
 
+func BucketActiveAt(bucket shared.M, now int64) bool {
+	end := shared.Integer(shared.First(bucket["expires_at"], bucket["period_end"]))
+	return end <= 0 || end*1000 > now
+}
+
 func LiveBalances(data shared.M, now int64) []any {
+	return planBalances(data, now, false)
+}
+
+// SnapshotBalances retains expired buckets for usage history.
+func SnapshotBalances(data shared.M, now int64) []any {
+	return planBalances(data, now, true)
+}
+
+// Older responses may omit plans or refer to a plan by either identifier.
+func planBalances(data shared.M, now int64, includeExpired bool) []any {
 	plans := shared.Arr(data["plans"])
 	active := map[string]bool{}
 	for _, v := range plans {
@@ -43,20 +58,15 @@ func LiveBalances(data shared.M, now int64) []any {
 	out := []any{}
 	for _, v := range shared.Arr(data["balances"]) {
 		b := shared.Obj(v)
-		end := shared.Integer(shared.First(b["expires_at"], b["period_end"]))
 		if len(plans) > 0 && shared.Truth(b["user_plan_id"]) && !active[shared.Str(b["user_plan_id"])] {
 			continue
 		}
-		if end > 0 && end*1000 <= now {
+		if !includeExpired && !BucketActiveAt(b, now) {
 			continue
 		}
 		out = append(out, b)
 	}
 	return out
-}
-
-func RemainingBalance(data shared.M, now int64) float64 {
-	return RemainingForModel(data, "", now)
 }
 
 // AccountModels returns a non-nil slice so dispatch can cache even an unrestricted account.
@@ -93,8 +103,13 @@ func SupportsModel(models []string, model string) bool {
 }
 
 func RemainingForModel(data shared.M, model string, now int64) float64 {
+	return RemainingInBuckets(LiveBalances(data, now), model)
+}
+
+// Multiple models can share the same set of live buckets for one snapshot.
+func RemainingInBuckets(buckets []any, model string) float64 {
 	remaining := float64(0)
-	for _, value := range LiveBalances(data, now) {
+	for _, value := range buckets {
 		bucket := shared.Obj(value)
 		if model != "" && !SupportsModel(BucketModels(bucket), model) {
 			continue

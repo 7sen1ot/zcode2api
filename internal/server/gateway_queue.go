@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	rand "math/rand/v2"
+	"slices"
 	"time"
 
 	"zcode2api/internal/fault"
@@ -12,10 +13,11 @@ import (
 const maxQueuedRequests = 1024
 
 type accountAssignment struct {
-	account shared.M
-	binding stickyReservation
-	busy    bool
-	failure *fault.Failure
+	account   shared.M
+	binding   stickyReservation
+	busy      bool
+	busyUntil int64
+	failure   *fault.Failure
 }
 
 type accountWaiter struct {
@@ -23,38 +25,20 @@ type accountWaiter struct {
 	o        inferOptions
 	skip     map[string]bool
 	deadline time.Time
-	wakeAt   time.Time
 	result   chan accountAssignment
 }
 
-func (a *App) availability() <-chan struct{} {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.available == nil {
-		a.available = make(chan struct{}, 1)
-	}
-	return a.available
-}
-
-func (a *App) notifyAvailableLocked() {
-	if a.available == nil {
-		a.available = make(chan struct{}, 1)
-	}
+func (a *App) notifyAvailable() {
 	// The queue has one dispatcher; a pending notification covers every
 	// state change published before its next dispatch pass.
 	shared.Wake(a.available)
 }
 
-func (a *App) notifyAvailable() { a.mu.Lock(); a.notifyAvailableLocked(); a.mu.Unlock() }
-
 func (a *App) acquire(ctx context.Context, o inferOptions, skip map[string]bool, limit time.Duration) (accountAssignment, error) {
 	if err := ctx.Err(); err != nil {
 		return accountAssignment{}, err
 	}
-	w := &accountWaiter{ctx: ctx, o: o, skip: skip, result: make(chan accountAssignment, 1)}
-	if limit >= 0 {
-		w.deadline = time.Now().Add(limit)
-	}
+	w := &accountWaiter{ctx: ctx, o: o, skip: skip, deadline: time.Now().Add(limit), result: make(chan accountAssignment, 1)}
 	a.scheduleMu.Lock()
 	if len(a.waiters) >= maxQueuedRequests {
 		a.scheduleMu.Unlock()
@@ -63,63 +47,46 @@ func (a *App) acquire(ctx context.Context, o inferOptions, skip map[string]bool,
 	a.waiters = append(a.waiters, w)
 	a.scheduleMu.Unlock()
 	a.notifyAvailable()
-	defer func() {
-		a.scheduleMu.Lock()
-		for i, pending := range a.waiters {
-			if pending == w {
-				copy(a.waiters[i:], a.waiters[i+1:])
-				a.waiters[len(a.waiters)-1] = nil
-				a.waiters = a.waiters[:len(a.waiters)-1]
-				break
-			}
-		}
-		// Cancellation can race with a dispatch that already reserved a slot.
-		select {
-		case assigned := <-w.result:
-			if assigned.account != nil {
-				a.finishAccountAttempt(assigned, nil, false, nil)
-			}
-		default:
-		}
-		a.scheduleMu.Unlock()
-		a.notifyAvailable()
-	}()
+	var err error
 	select {
 	case <-ctx.Done():
-		return accountAssignment{}, ctx.Err()
+		err = ctx.Err()
 	case <-a.ctx.Done():
-		return accountAssignment{}, a.ctx.Err()
+		err = a.ctx.Err()
 	case assigned := <-w.result:
 		if assigned.failure != nil {
 			return assigned, assigned.failure
 		}
 		return assigned, nil
 	}
+
+	// Dispatch removes completed waiters. Only cancellation can leave a
+	// queued waiter or a reserved slot that nobody will consume.
+	a.scheduleMu.Lock()
+	defer a.scheduleMu.Unlock()
+	select {
+	case assigned := <-w.result:
+		if assigned.account != nil {
+			a.finishAccountAttempt(assigned, nil, false, nil)
+		}
+	default:
+		if i := slices.Index(a.waiters, w); i >= 0 {
+			a.waiters = slices.Delete(a.waiters, i, i+1)
+		}
+	}
+	return accountAssignment{}, err
 }
 
 // One dispatcher owns wakeups and cooldown timers for the entire queue.
 func (a *App) runAccountQueue() {
-	changed := a.availability()
 	for a.ctx.Err() == nil {
 		// Consume changes before reading state. Changes during or after the
 		// pass remain queued, including those racing with the timer setup.
 		select {
-		case <-changed:
+		case <-a.available:
 		default:
 		}
-		dispatchAt := shared.NowMS()
-		a.dispatchAccounts()
-		a.scheduleMu.Lock()
-		var wakeAt time.Time
-		for _, w := range a.waiters {
-			if wakeAt.IsZero() || w.wakeAt.Before(wakeAt) {
-				wakeAt = w.wakeAt
-			}
-		}
-		if !wakeAt.IsZero() {
-			wakeAt = a.nextBusyWake(wakeAt, dispatchAt)
-		}
-		a.scheduleMu.Unlock()
+		wakeAt := a.dispatchAccounts()
 		var timer *time.Timer
 		var tick <-chan time.Time
 		if !wakeAt.IsZero() {
@@ -128,7 +95,7 @@ func (a *App) runAccountQueue() {
 		}
 		select {
 		case <-a.ctx.Done():
-		case <-changed:
+		case <-a.available:
 		case <-tick:
 		}
 		if timer != nil {
@@ -138,45 +105,44 @@ func (a *App) runAccountQueue() {
 }
 
 // Serve older compatible waiters first; a blocked key must not block other pools.
-func (a *App) dispatchAccounts() {
+func (a *App) dispatchAccounts() time.Time {
 	a.scheduleMu.Lock()
 	defer a.scheduleMu.Unlock()
+	var nextWake time.Time
 	if len(a.waiters) == 0 {
-		return
+		return nextWake
 	}
 	// Share database state within this pass only. Each assignment checks live
 	// occupancy and cooldowns when reserving a slot.
-	type snapshot struct {
-		pools        []schedulingPool
-		err          error
-		expiryAt     int64
-		expiryLoaded bool
-	}
-	snapshots := make(map[string]snapshot)
+	snapshots := make(map[string]*schedulingSnapshot)
 	lastByGroupOrder := make(map[string]*accountWaiter)
 	for _, w := range a.waiters {
 		lastByGroupOrder[shared.Str(w.o.Key["group_order"])] = w
 	}
-	minWindow := int64(shared.Num(shared.Fallback(a.configValue("retry", "min_request_window_sec"), 60)) * 1000)
+	// The defaults are already applied at load time. Zero permits any unexpired card.
+	minWindow := max(int64(1), int64(shared.Num(a.configValue("retry", "min_request_window_sec"))*1000))
 	// A boundary crossed during this pass must cause an immediate recheck.
 	snapshotAt := shared.NowMS()
 	pending := a.waiters[:0]
 	for _, w := range a.waiters {
 		groupOrder := shared.Str(w.o.Key["group_order"])
 		last := lastByGroupOrder[groupOrder] == w
-		candidates, loaded := snapshots[groupOrder]
+		candidates := snapshots[groupOrder]
 		if last {
 			delete(snapshots, groupOrder)
 		}
 		if w.ctx.Err() != nil {
 			continue
 		}
-		if !loaded {
+		if candidates == nil {
+			candidates = &schedulingSnapshot{}
 			candidates.pools, candidates.err = a.schedulingPools(groupOrder)
 			if candidates.err != nil && a.ctx.Err() == nil {
 				a.log.Printf("read scheduling accounts: %v", candidates.err)
 			}
 			if !last {
+				candidates.byModel = make(map[string]*schedulingCandidates)
+				candidates.expiryAt = nextSchedulingExpiry(candidates.pools, snapshotAt, minWindow)
 				snapshots[groupOrder] = candidates
 			}
 		}
@@ -184,13 +150,13 @@ func (a *App) dispatchAccounts() {
 			w.result <- accountAssignment{failure: gatewayStorageUnavailable("暂时无法读取调度账号")}
 			continue
 		}
-		assigned, upstreamBusy := a.selectAccount(w.o, w.skip, candidates.pools, minWindow)
+		assigned, upstreamBusy := a.selectAccount(w.o, w.skip, candidates, minWindow)
 		account, busy, failure := assigned.account, assigned.busy, assigned.failure
 		now := time.Now()
 		window := w.o.Throttle
 		// A provider busy response may use the full retry budget. Keep the
 		// original slot deadline for later passes that see only local contention.
-		waitBusy := busy && (upstreamBusy || w.deadline.IsZero() || now.Before(w.deadline))
+		waitBusy := busy && (upstreamBusy || now.Before(w.deadline))
 		if account == nil && waitBusy {
 			// A healthy account can still free a slot under the ordinary queue budget.
 			window.until, window.last = time.Time{}, nil
@@ -204,26 +170,29 @@ func (a *App) dispatchAccounts() {
 				window.last = failure
 			}
 		}
-		w.wakeAt = window.deadline(w.o.BudgetDeadline)
-		waitThrottle := isThrottle(failure) && window.ready.Before(w.wakeAt)
-		if account == nil && now.Before(w.wakeAt) && (waitBusy || waitThrottle) {
+		wakeAt := window.deadline(w.o.BudgetDeadline)
+		waitThrottle := isThrottle(failure) && window.ready.Before(wakeAt)
+		if account == nil && now.Before(wakeAt) && (waitBusy || waitThrottle) {
 			if waitThrottle {
-				w.wakeAt = window.ready
+				wakeAt = window.ready
 			}
-			if waitBusy && !upstreamBusy && !w.deadline.IsZero() && w.deadline.Before(w.wakeAt) {
-				w.wakeAt = w.deadline
+			if waitBusy && !upstreamBusy && w.deadline.Before(wakeAt) {
+				wakeAt = w.deadline
 			}
-			if !candidates.expiryLoaded {
+			// A single waiter needs an expiry scan only if it stays queued.
+			if candidates.byModel == nil {
 				candidates.expiryAt = nextSchedulingExpiry(candidates.pools, snapshotAt, minWindow)
-				candidates.expiryLoaded = true
-				if !last {
-					snapshots[groupOrder] = candidates
+			}
+			// Include deadlines crossed while checking the rest of the pool.
+			for _, at := range []int64{candidates.expiryAt, assigned.busyUntil} {
+				if at > 0 {
+					if ready := time.UnixMilli(at); ready.Before(wakeAt) {
+						wakeAt = ready
+					}
 				}
 			}
-			if candidates.expiryAt > 0 {
-				if expiry := time.UnixMilli(candidates.expiryAt); expiry.Before(w.wakeAt) {
-					w.wakeAt = expiry
-				}
+			if nextWake.IsZero() || wakeAt.Before(nextWake) {
+				nextWake = wakeAt
 			}
 			pending = append(pending, w)
 		} else {
@@ -232,29 +201,19 @@ func (a *App) dispatchAccounts() {
 	}
 	clear(a.waiters[len(pending):])
 	a.waiters = pending
-}
-
-func (a *App) nextBusyWake(wakeAt time.Time, dispatchAt int64) time.Time {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, s := range a.states {
-		// Also recheck deadlines crossed while dispatch was reading state.
-		if s.BusyUntil > dispatchAt {
-			if ready := time.UnixMilli(s.BusyUntil); ready.Before(wakeAt) {
-				wakeAt = ready
-			}
-		}
-	}
-	return wakeAt
+	return nextWake
 }
 
 func (a *App) admitAccount(account shared.M) {
+	if !shared.Truth(account["_busy_probe"]) {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.states[shared.Str(account["id"])]
 	if s != nil && s.BusyGeneration == shared.Integer(account["_busy_generation"]) {
 		s.BusyUntil, s.BusyProbe, s.BusyBackoffStep = 0, false, 0
-		a.notifyAvailableLocked()
+		a.notifyAvailable()
 	}
 }
 
@@ -266,7 +225,7 @@ func (a *App) finishAccountAttempt(assigned accountAssignment, failure *fault.Fa
 	a.finishPoolProbeLocked(account, failure, completed)
 	s := a.states[shared.Str(account["id"])]
 	if s == nil {
-		a.notifyAvailableLocked()
+		a.notifyAvailable()
 		return // Do not recreate state for an account deleted during inference.
 	}
 	s.Inflight = max(0, s.Inflight-1)
@@ -280,7 +239,7 @@ func (a *App) finishAccountAttempt(assigned accountAssignment, failure *fault.Fa
 		}
 		delay := accountBusyDelay(params, s.BusyBackoffStep, failure.RetryAfter)
 		s.BusyGeneration++
-		s.BusyUntil = max(s.BusyUntil, shared.NowMS()+max(50*time.Millisecond, delay).Milliseconds())
+		s.BusyUntil = max(s.BusyUntil, shared.NowMS()+delay.Milliseconds())
 		s.BusyProbe = false
 	} else if s.BusyGeneration == shared.Integer(account["_busy_generation"]) {
 		s.BusyProbe = false
@@ -288,7 +247,7 @@ func (a *App) finishAccountAttempt(assigned accountAssignment, failure *fault.Fa
 			s.BusyUntil, s.BusyBackoffStep = 0, 0
 		}
 	}
-	a.notifyAvailableLocked()
+	a.notifyAvailable()
 }
 
 func accountBusyDelay(params shared.M, step int, retryAfter time.Duration) time.Duration {

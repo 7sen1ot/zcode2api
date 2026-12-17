@@ -20,6 +20,19 @@ import (
 	"zcode2api/internal/shared"
 )
 
+const upstreamJSONBodyLimit = 32 << 20
+
+// A native message may omit code. Management endpoints require it. Neither
+// should accept an explicit error just because the envelope also says "0".
+func upstreamRefused(payload shared.M) bool {
+	message, _ := payload["error"].(string)
+	if payload["success"] == false || payload["type"] == "error" || strings.TrimSpace(message) != "" || len(shared.Obj(payload["error"])) > 0 {
+		return true
+	}
+	code := payload["code"]
+	return code != nil && !shared.CodeIs(code, 0) && !shared.CodeIs(code, 200)
+}
+
 type diskJar struct {
 	mu      sync.Mutex
 	path    string
@@ -28,8 +41,9 @@ type diskJar struct {
 }
 
 func (a *App) jar(id string) *diskJar {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	// On a cache miss SQLite and disk I/O must not block gateway dispatch.
+	a.jarsMu.Lock()
+	defer a.jarsMu.Unlock()
 	if j := a.jars[id]; j != nil {
 		return j
 	}
@@ -221,19 +235,19 @@ func (a *App) api(ctx context.Context, account shared.M, method, path, token str
 	if jar != nil {
 		jar.capture(res)
 	}
-	b, e := io.ReadAll(io.LimitReader(res.Body, (32<<20)+1))
+	b, e := io.ReadAll(io.LimitReader(res.Body, upstreamJSONBodyLimit+1))
 	if e != nil {
 		if res.StatusCode == http.StatusTooManyRequests {
 			return fault.ApiResult{}, &fault.Failure{Kind: "rate_limit", Code: "rate_limit_error", Status: res.StatusCode, Message: "请求频率受限", Retryable: true, RetryAfter: fault.RetryAfter(res.Header.Get("Retry-After"), time.Now())}
 		}
 		return fault.ApiResult{}, e
 	}
-	if len(b) > 32<<20 {
+	if len(b) > upstreamJSONBodyLimit {
 		return fault.ApiResult{}, fault.Invalid("上游响应超过 32MB")
 	}
 	decoded := shared.ParseBytes(b, nil)
 	j := shared.Obj(decoded)
-	result = fault.ApiResult{Status: res.StatusCode, JSON: j, Header: res.Header, OK: res.StatusCode == 200 && (shared.CodeIs(j["code"], 0) || shared.CodeIs(j["code"], 200))}
+	result = fault.ApiResult{Status: res.StatusCode, JSON: j, Header: res.Header, OK: res.StatusCode == http.StatusOK && j["code"] != nil && !upstreamRefused(j)}
 	if !result.OK {
 		// Classification historically uses only the bounded diagnostic prefix.
 		if len(b) > fault.FailureBodyLimit {

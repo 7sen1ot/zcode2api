@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
 	rand "math/rand/v2"
 	"time"
 
@@ -88,11 +89,11 @@ func (a *App) pollAccount(ctx context.Context, id string) {
 		a.scheduleNext(id, a.balancePollInterval())
 		return
 	}
-	_, _ = a.checkAccountBalance(ctx, r, false)
+	_, _ = a.checkAccountBalance(ctx, r, tokens["zcode_jwt"], false)
 }
 
 func (a *App) balancePollInterval() time.Duration {
-	cfg := a.config("poll_interval_sec", "poll_jitter_sec")
+	cfg := a.config()
 	return max(time.Second, time.Duration((shared.Num(cfg["poll_interval_sec"])+rand.Float64()*shared.Num(cfg["poll_jitter_sec"]))*float64(time.Second)))
 }
 
@@ -126,9 +127,8 @@ func (a *App) checkWebSession(ctx context.Context, r shared.M, token string, man
 	return shared.M{"ok": ok, "status": status, "reason": reason}, nil
 }
 
-// Manual verification bypasses the short balance cache. Both entry points
-// apply the same evidence and schedule the next balance check.
-func (a *App) checkAccountBalance(ctx context.Context, r shared.M, fresh bool) (shared.M, error) {
+// Manual verification and polling share evidence and schedule the next check.
+func (a *App) checkAccountBalance(ctx context.Context, r shared.M, jwt string, manual bool) (shared.M, error) {
 	id := shared.Str(r["id"])
 	a.mu.Lock()
 	previousDue := a.pollDue[id]
@@ -139,7 +139,7 @@ func (a *App) checkAccountBalance(ctx context.Context, r shared.M, fresh bool) (
 			return
 		}
 		// Manual checks run outside the poll worker registry.
-		if fresh {
+		if manual {
 			a.balances.applyMu.Lock()
 			defer a.balances.applyMu.Unlock()
 			// A transient database failure must not strand a new account without a poll.
@@ -149,33 +149,34 @@ func (a *App) checkAccountBalance(ctx context.Context, r shared.M, fresh bool) (
 		}
 		a.mu.Lock()
 		// Preserve explicit refreshes queued while the balance call was in flight.
-		if (fresh || a.polling[id]) && a.pollDue[id] == previousDue {
+		if (manual || a.polling[id]) && a.pollDue[id] == previousDue {
 			a.pollDue[id] = shared.NowMS() + delay.Milliseconds()
 			shared.Wake(a.pollWake)
 		}
 		a.mu.Unlock()
 	}()
-	b, err := a.sharedBalance(ctx, r, fresh)
+	b, err := a.sharedBalance(ctx, r, jwt)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err == errAccountRemoved {
-		return failedVerification("", err), nil
-	}
-	if err == errAccountDisabled {
-		return failedVerification("disabled", err), nil
+	rejected := func(status string, err error) (shared.M, error) {
+		if err == errBalanceStale || err == errAccountChanged {
+			delay = time.Second
+		}
+		return failedVerification(status, err), nil
 	}
 	if err == nil && shared.Truth(b["ok"]) {
 		status, err := a.applyBalance(r, b)
 		if err != nil {
-			return failedVerification(status, err), nil
+			return rejected(status, err)
 		}
 		result := shared.M{"ok": true, "status": status}
-		if fresh {
-			delete(b, "_balance_scope")
-			delete(b, "_balance_generation")
+		if manual {
+			b = maps.Clone(b)
+			delete(b, "_balance_key")
 			delete(b, "_balance_sequence")
 			delete(b, "_balance_requested_at")
+			delete(b, "_snapshot_balances")
 			result["balance"] = b
 		}
 		return result, nil
@@ -187,14 +188,13 @@ func (a *App) checkAccountBalance(ctx context.Context, r shared.M, fresh bool) (
 			return failedVerification("", failure), nil
 		}
 		if failure.Code == "balance_context_changed" {
-			delay = time.Second
 			a.balances.applyMu.Lock()
 			current, cause := a.accountForUpdateLocked(r, nil)
 			a.balances.applyMu.Unlock()
 			if cause == nil {
 				cause = errBalanceStale
 			}
-			return failedVerification(shared.Str(current["status"]), cause), nil
+			return rejected(shared.Str(current["status"]), cause)
 		}
 	}
 	reason := shared.Str(shared.Fallback(b["reason"], fault.ConciseFailureMessage(failure)))
@@ -214,12 +214,12 @@ func (a *App) checkAccountBalance(ctx context.Context, r shared.M, fresh bool) (
 	}
 	status, err := a.updateAccountStatusIfCurrent(r, b, fields)
 	if err != nil {
-		return failedVerification(status, err), nil
+		return rejected(status, err)
 	}
-	if !fresh && fields["status"] == "needs_relogin" {
+	if !manual && fields["status"] == "needs_relogin" {
 		_, _ = a.startOAuth(ctx, a.accountLoginProvider(r), id, false)
 	}
-	if fresh {
+	if manual {
 		return shared.M{"ok": false, "status": status, "reason": reason}, nil
 	}
 	return nil, nil
@@ -280,5 +280,5 @@ func (a *App) verify(ctx context.Context, r shared.M) (shared.M, error) {
 		}
 		return shared.M{"ok": false, "status": "unverified", "reason": "缺少可用凭据"}, nil
 	}
-	return a.checkAccountBalance(ctx, r, true)
+	return a.checkAccountBalance(ctx, r, t["zcode_jwt"], true)
 }
