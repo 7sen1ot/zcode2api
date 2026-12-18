@@ -23,13 +23,18 @@ import (
 )
 
 type managedProxyRuntime struct {
-	endpoints  []routing.ProxyEndpoint
-	expires    time.Time
-	references int
-	retired    bool
-	done       chan struct{}
-	stopOnce   sync.Once
-	stopFn     func()
+	fingerprint string
+	endpoints   []routing.ProxyEndpoint
+	expires     time.Time
+	references  int
+	retired     bool
+	done        chan struct{}
+	stopOnce    sync.Once
+	stopFn      func()
+}
+
+func subscriptionRefreshInterval(options shared.M) time.Duration {
+	return time.Duration(max(60, shared.Num(options["refresh_interval_sec"]))) * time.Second
 }
 
 func (runtime *managedProxyRuntime) stop() { runtime.stopOnce.Do(runtime.stopFn) }
@@ -70,10 +75,33 @@ func (a *App) acquireManagedProxy(ctx context.Context, generation uint64) (*mana
 	// Fetch and launch outside the selection lock. Settings can retire this
 	// generation while a refresh is in progress.
 	options := manager.options
+	previous := manager.current
 	ready := make(chan struct{})
 	manager.refreshing = ready
 	manager.mu.Unlock()
-	next, err := a.startManagedProxy(ctx, options)
+	nodes, err := a.subscriptionNodes(ctx, options)
+	var next *managedProxyRuntime
+	if err == nil {
+		fp := routing.SubscriptionFingerprint(nodes)
+		if previous != nil && previous.alive() && previous.fingerprint == fp {
+			manager.mu.Lock()
+			if manager.closing || generation != manager.generation {
+				close(ready)
+				manager.mu.Unlock()
+				return nil, routing.ProxyFailure("proxy_canceled", "代理配置已变更或服务已停止")
+			}
+			if manager.current == previous && previous.alive() {
+				previous.expires = time.Now().Add(subscriptionRefreshInterval(options))
+				previous.references++
+				manager.refreshing = nil
+				close(ready)
+				manager.mu.Unlock()
+				return previous, nil
+			}
+			manager.mu.Unlock()
+		}
+		next, err = a.startManagedProxyWithNodes(ctx, options, nodes, fp)
+	}
 	manager.mu.Lock()
 	close(ready)
 	if manager.closing || generation != manager.generation {
@@ -148,46 +176,67 @@ func (a *App) subscriptionNodes(ctx context.Context, options shared.M) ([]routin
 		}
 		return nil
 	}}
-	request, err := http.NewRequestWithContext(ctx, "GET", shared.Str(options["subscription_url"]), nil)
-	if err != nil {
-		return nil, routing.ProxyFailure("proxy_subscription_invalid", "订阅地址无效")
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, routing.ProxyFailure("proxy_subscription_unavailable", "拉取订阅失败，请检查服务器网络及订阅地址")
-	}
-	body, readErr := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
-	response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		failure := &fault.Failure{Kind: "server", Code: "proxy_subscription_unavailable", Status: response.StatusCode,
-			Message: fmt.Sprintf("代理订阅获取失败（HTTP %d）", response.StatusCode)}
-		// Recognize only known authentication errors; never expose response bodies
-		// or request errors, which can contain the private subscription URL.
-		text := strings.ToLower(string(body))
-		if response.StatusCode == http.StatusUnauthorized || (response.StatusCode == http.StatusForbidden &&
-			(strings.Contains(text, "token is error") || strings.Contains(text, "invalid token") || strings.Contains(text, "token expired"))) {
-			failure.Code = "proxy_subscription_auth_failed"
-			failure.Message = fmt.Sprintf("订阅令牌错误或已失效（HTTP %d），请重新复制有效订阅链接", response.StatusCode)
+	rawURL, filter := shared.Str(options["subscription_url"]), shared.Str(options["subscription_filter"])
+	var lastErr error
+	for _, userAgent := range []string{"clash.meta", ""} {
+		request, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+		if err != nil {
+			return nil, routing.ProxyFailure("proxy_subscription_invalid", "订阅地址无效")
 		}
-		return nil, failure
+		if userAgent != "" {
+			request.Header.Set("User-Agent", userAgent)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return nil, routing.ProxyFailure("proxy_subscription_unavailable", "拉取订阅失败，请检查服务器网络及订阅地址")
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			failure := &fault.Failure{Kind: "server", Code: "proxy_subscription_unavailable", Status: response.StatusCode,
+				Message: fmt.Sprintf("代理订阅获取失败（HTTP %d）", response.StatusCode)}
+			// Recognize only known authentication errors; never expose response bodies
+			// or request errors, which can contain the private subscription URL.
+			text := strings.ToLower(string(body))
+			if response.StatusCode == http.StatusUnauthorized || (response.StatusCode == http.StatusForbidden &&
+				(strings.Contains(text, "token is error") || strings.Contains(text, "invalid token") || strings.Contains(text, "token expired"))) {
+				failure.Code = "proxy_subscription_auth_failed"
+				failure.Message = fmt.Sprintf("订阅令牌错误或已失效（HTTP %d），请重新复制有效订阅链接", response.StatusCode)
+			}
+			return nil, failure
+		}
+		if readErr != nil {
+			return nil, routing.ProxyFailure("proxy_subscription_unavailable", "读取代理订阅响应失败，请稍后重试")
+		}
+		if len(body) > 2<<20 {
+			lastErr = routing.ProxyFailure("proxy_subscription_response_too_large", "代理订阅响应超过 2 MB")
+			continue
+		}
+		nodes, err := routing.DecodeSubscription(body, filter)
+		if err == nil {
+			return nodes, nil
+		}
+		lastErr = err
+		code := routing.AsProxyFailure(err).Code
+		if userAgent == "" || (code != "proxy_subscription_invalid" && code != "proxy_subscription_empty") {
+			return nil, err
+		}
 	}
-	if readErr != nil {
-		return nil, routing.ProxyFailure("proxy_subscription_unavailable", "读取代理订阅响应失败，请稍后重试")
-	}
-	if len(body) > 2<<20 {
-		return nil, routing.ProxyFailure("proxy_subscription_response_too_large", "代理订阅响应超过 2 MB")
-	}
-	return routing.DecodeSubscription(body, shared.Str(options["subscription_filter"]))
+	return nil, lastErr
 }
 
 func (a *App) startManagedProxy(ctx context.Context, options shared.M) (*managedProxyRuntime, error) {
-	binary, err := a.resolveMihomo(shared.Str(options["mihomo_path"]))
-	if err != nil {
-		return nil, routing.ProxyFailure("proxy_runtime_missing", "未找到 Mihomo；可在设置中点击安装，或填写已有可执行文件路径")
-	}
 	nodes, err := a.subscriptionNodes(ctx, options)
 	if err != nil {
 		return nil, err
+	}
+	return a.startManagedProxyWithNodes(ctx, options, nodes, routing.SubscriptionFingerprint(nodes))
+}
+
+func (a *App) startManagedProxyWithNodes(ctx context.Context, options shared.M, nodes []routing.SubscriptionNode, fingerprint string) (*managedProxyRuntime, error) {
+	binary, err := a.resolveMihomo(shared.Str(options["mihomo_path"]))
+	if err != nil {
+		return nil, routing.ProxyFailure("proxy_runtime_missing", "未找到 Mihomo；可在设置中点击安装，或填写已有可执行文件路径")
 	}
 	parent := filepath.Join(a.data, "runtime")
 	if err = os.MkdirAll(parent, 0700); err != nil {
@@ -246,7 +295,12 @@ func (a *App) startManagedProxy(ctx context.Context, options shared.M) (*managed
 		err = routing.ProxyFailure("proxy_runtime_error", "无法启动 Mihomo，请检查可执行文件及平台架构")
 		return nil, err
 	}
-	runtime := &managedProxyRuntime{endpoints: endpoints, expires: time.Now().Add(time.Duration(shared.Num(options["refresh_interval_sec"])) * time.Second), done: make(chan struct{})}
+	runtime := &managedProxyRuntime{
+		fingerprint: fingerprint,
+		endpoints:   endpoints,
+		expires:     time.Now().Add(subscriptionRefreshInterval(options)),
+		done:        make(chan struct{}),
+	}
 	go func() { command.Wait(); close(runtime.done) }()
 	runtime.stopFn = func() {
 		cancel()

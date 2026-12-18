@@ -26,11 +26,19 @@ func (a *App) startProxyHealthProbes() {
 				ctx, cancel := context.WithCancel(a.ctx)
 				a.proxies.mu.Lock()
 				generation, endpoints := a.proxies.generation, a.proxies.endpoints
-				manual := a.proxies.options["source"] == "manual"
+				enabled := shared.Truth(a.proxies.options["enabled"])
+				source := shared.Str(a.proxies.options["source"])
+				current := a.proxies.current
+				needsSubscriptionRefresh := enabled && source == "subscription" && a.proxies.configErr == nil &&
+					(current == nil || !current.alive() || !time.Now().Before(current.expires))
 				a.proxies.probeCancel = cancel
 				a.proxies.mu.Unlock()
-				if manual && len(endpoints) > 0 {
+				if enabled && source == "manual" && len(endpoints) > 0 {
 					a.probeManualExits(ctx, endpoints, generation)
+				} else if needsSubscriptionRefresh {
+					if runtime, err := a.acquireManagedProxy(ctx, generation); err == nil && runtime != nil {
+						a.releaseManagedProxy(runtime)
+					}
 				}
 				cancel()
 				timer := time.NewTimer(time.Minute)

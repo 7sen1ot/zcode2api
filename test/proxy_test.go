@@ -169,3 +169,118 @@ func TestProxySubscription(t *testing.T) {
 		t.Fatal("empty node selection was accepted")
 	}
 }
+
+func TestProxySubscriptionClashYAML(t *testing.T) {
+	const clashYAML = `
+proxies:
+  - name: hk-anytls
+    type: anytls
+    server: hk.invalid
+    port: 443
+    password: secret
+    sni: hk.invalid
+    skip-cert-verify: true
+    dialer-proxy: chain
+    interface-name: eth0
+    routing-mark: 1234
+    sub_tag: ignored
+  - name: hk-anytls-dup
+    type: anytls
+    server: hk.invalid
+    port: 443
+    password: secret
+    sni: hk.invalid
+    skip-cert-verify: true
+  - name: jp-https
+    type: https
+    server: jp.invalid
+    port: 8443
+    username: u
+    password: p
+    skip-cert-verify: true
+  - name: sg-hy2
+    type: hy2
+    server: sg.invalid
+    port: "443"
+    password: pw
+  - name: unsafe-direct
+    type: direct
+    server: 127.0.0.1
+    port: 80
+  - name: unsafe-reject
+    type: reject
+    server: 127.0.0.1
+    port: 80
+`
+	for _, tc := range []struct{ name, input string }{
+		{"plain_yaml", clashYAML},
+		{"base64_yaml", base64.StdEncoding.EncodeToString([]byte(clashYAML))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := proxy.DecodeSubscription([]byte(tc.input), "")
+			if err != nil {
+				t.Fatalf("DecodeSubscription failed: %v", err)
+			}
+			if len(got) != 3 {
+				t.Fatalf("expected 3 deduplicated safe nodes, got %d: %+v", len(got), got)
+			}
+			if got[0].Name != "hk-anytls" || got[0].Config["type"] != "anytls" {
+				t.Fatalf("unexpected first node: %+v", got[0])
+			}
+			for _, forbidden := range []string{"dialer-proxy", "interface-name", "routing-mark", "sub_tag"} {
+				if _, exists := got[0].Config[forbidden]; exists {
+					t.Fatalf("forbidden field %q leaked into Mihomo config", forbidden)
+				}
+			}
+			if got[1].Config["type"] != "http" || got[1].Config["tls"] != true || got[1].Config["port"] != 8443 {
+				t.Fatalf("expected https normalized to http+tls: %+v", got[1])
+			}
+			if got[2].Config["type"] != "hysteria2" || got[2].Config["port"] != 443 {
+				t.Fatalf("expected hy2 normalized to hysteria2 with int port: %+v", got[2])
+			}
+		})
+	}
+}
+
+func TestProxySubscriptionMultiProtocolURIs(t *testing.T) {
+	ssUser := base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:ss-pass"))
+	ssLegacy := base64.StdEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:legacy-pass@ss2.invalid:8389"))
+	vmessPayload := base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"vm-1","add":"vm.invalid","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto","net":"ws","host":"cdn.invalid","path":"/vm","tls":"tls","sni":"sni.invalid"}`))
+	lines := strings.Join([]string{
+		"trojan://tr-pass@tr.invalid:443?sni=tr.invalid&insecure=1&type=ws&path=/ws&host=ws.invalid#tr-1",
+		"ss://" + ssUser + "@ss.invalid:8388#ss-1",
+		"ss://" + ssLegacy + "#ss-2",
+		"vmess://" + vmessPayload,
+		"anytls://any-pass@any.invalid:443?sni=any.invalid&insecure=1&fp=chrome#any-1",
+		"vless://22222222-2222-2222-2222-222222222222@vl.invalid:443?type=grpc&security=tls&serviceName=grpcSvc#vl-grpc",
+	}, "\n")
+
+	got, err := proxy.DecodeSubscription([]byte(lines), "")
+	if err != nil {
+		t.Fatalf("DecodeSubscription failed: %v", err)
+	}
+	if len(got) != 6 {
+		t.Fatalf("expected 6 parsed URI nodes, got %d", len(got))
+	}
+	wantTypes := []string{"trojan", "ss", "ss", "vmess", "anytls", "vless"}
+	for i, want := range wantTypes {
+		if got[i].Config["type"] != want {
+			t.Errorf("node[%d] type=%v, want %s", i, got[i].Config["type"], want)
+		}
+	}
+	if got[1].Config["cipher"] != "aes-256-gcm" || got[1].Config["password"] != "ss-pass" {
+		t.Errorf("unexpected SIP002 ss config: %+v", got[1].Config)
+	}
+	if got[2].Config["server"] != "ss2.invalid" || got[2].Config["port"] != 8389 {
+		t.Errorf("unexpected legacy ss config: %+v", got[2].Config)
+	}
+	if got[3].Name != "vm-1" || got[3].Config["network"] != "ws" || got[3].Config["tls"] != true {
+		t.Errorf("unexpected vmess config: %+v", got[3])
+	}
+	if got[4].Config["password"] != "any-pass" || got[4].Config["skip-cert-verify"] != true {
+		t.Errorf("unexpected anytls config: %+v", got[4].Config)
+	}
+	if got[5].Config["network"] != "grpc" {
+		t.Errorf("unexpected vless grpc config: %+v", got[5].Config)
+	}
+}
