@@ -2,14 +2,18 @@ package proxy
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"zcode2api/internal/shared"
 )
+
+const maxSubscriptionNodes = 64
 
 type SubscriptionNode struct {
 	ID     string   `json:"-"`
@@ -17,23 +21,19 @@ type SubscriptionNode struct {
 	Config shared.M `json:"-"`
 }
 
-func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) {
-	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\ufeff"))
-	if !strings.Contains(text, "://") {
-		compact := strings.Join(strings.Fields(text), "")
-		var decoded []byte
-		var err error
-		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-			decoded, err = encoding.DecodeString(compact)
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, ProxyFailure("proxy_subscription_invalid", "订阅不是有效的 URI 或 Base64 URI 列表")
-		}
-		text = strings.TrimSpace(strings.TrimPrefix(string(decoded), "\ufeff"))
+func SubscriptionFingerprint(nodes []SubscriptionNode) string {
+	summary := make([][2]string, len(nodes))
+	for i, node := range nodes {
+		summary[i] = [2]string{node.ID, node.Name}
 	}
+	return shared.JSONHash(summary)
+}
+
+type clashSubscriptionDoc struct {
+	Proxies *[]map[string]any `yaml:"proxies"`
+}
+
+func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) {
 	var pattern *regexp.Regexp
 	if filter != "" {
 		var err error
@@ -42,112 +42,194 @@ func DecodeSubscription(body []byte, filter string) ([]SubscriptionNode, error) 
 			return nil, ProxyFailure("proxy_subscription_invalid", "节点筛选表达式无效")
 		}
 	}
+
+	text := strings.TrimSpace(strings.TrimPrefix(string(body), "\ufeff"))
+	if nodes, isClash, err := decodeClashSubscription(text, pattern); err != nil {
+		return nil, err
+	} else if isClash {
+		return finalizeSubscriptionNodes(nodes)
+	}
+
+	if !strings.Contains(text, "://") {
+		decoded, err := decodeBase64Flexible(text)
+		if err != nil {
+			return nil, ProxyFailure("proxy_subscription_invalid", "订阅不是有效的 Clash YAML、URI 或 Base64 订阅")
+		}
+		text = strings.TrimSpace(strings.TrimPrefix(string(decoded), "\ufeff"))
+		if nodes, isClash, err := decodeClashSubscription(text, pattern); err != nil {
+			return nil, err
+		} else if isClash {
+			return finalizeSubscriptionNodes(nodes)
+		}
+	}
+
+	nodes, err := decodeURISubscription(text, pattern)
+	if err != nil {
+		return nil, err
+	}
+	return finalizeSubscriptionNodes(nodes)
+}
+
+func finalizeSubscriptionNodes(nodes []SubscriptionNode) ([]SubscriptionNode, error) {
+	if len(nodes) == 0 {
+		return nil, ProxyFailure(
+			"proxy_subscription_empty",
+			"没有匹配的受支持节点；支持 Clash/Mihomo YAML 及 VLESS、Hysteria2、Trojan、SS、VMess、AnyTLS、HTTP/HTTPS URI 订阅",
+		)
+	}
+	return nodes, nil
+}
+
+func decodeBase64Flexible(text string) ([]byte, error) {
+	compact := strings.Join(strings.Fields(text), "")
+	var err error
+	for _, encoding := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		var decoded []byte
+		decoded, err = encoding.DecodeString(compact)
+		if err == nil {
+			return decoded, nil
+		}
+	}
+	return nil, err
+}
+
+func decodeClashSubscription(text string, pattern *regexp.Regexp) ([]SubscriptionNode, bool, error) {
+	var doc clashSubscriptionDoc
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil || doc.Proxies == nil {
+		return nil, false, nil
+	}
 	seen := map[string]bool{}
-	nodes := []SubscriptionNode{}
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	nodes := make([]SubscriptionNode, 0, min(len(*doc.Proxies), maxSubscriptionNodes))
+	for _, rawProxy := range *doc.Proxies {
+		name, config, ok := normalizeClashProxy(rawProxy, len(nodes)+1)
+		if !ok {
 			continue
-		}
-		u, err := url.Parse(line)
-		if err != nil || u.Hostname() == "" {
-			continue
-		}
-		name := u.Fragment
-		if name == "" {
-			name = fmt.Sprintf("节点 %d", len(nodes)+1)
 		}
 		if pattern != nil && !pattern.MatchString(name) || strings.ContainsAny(name, "\r\n\x00") {
 			continue
 		}
-		port := 443
-		if u.Port() != "" {
-			port, err = strconv.Atoi(u.Port())
-			if err != nil || port < 1 || port > 65535 {
-				continue
-			}
-		} else if u.Scheme == "http" {
-			port = 80
-		}
-		query := u.Query()
-		config := shared.M{"server": u.Hostname(), "port": port, "udp": true}
-		flag := func(key string) bool { return query.Get(key) == "1" || strings.EqualFold(query.Get(key), "true") }
-		switch u.Scheme {
-		case "vless":
-			if u.User == nil || u.User.Username() == "" {
-				continue
-			}
-			config["type"], config["uuid"] = "vless", u.User.Username()
-			network := query.Get("type")
-			if network == "" || network == "raw" {
-				network = "tcp"
-			}
-			if network != "tcp" && network != "ws" {
-				continue
-			}
-			config["network"] = network
-			security := query.Get("security")
-			config["tls"] = security == "tls" || security == "reality"
-			config["skip-cert-verify"] = flag("insecure") || flag("allowInsecure")
-			for from, to := range map[string]string{"flow": "flow", "sni": "servername", "fp": "client-fingerprint"} {
-				if value := query.Get(from); value != "" {
-					config[to] = value
-				}
-			}
-			if security == "reality" {
-				if query.Get("pbk") == "" {
-					continue
-				}
-				config["reality-opts"] = shared.M{"public-key": query.Get("pbk"), "short-id": query.Get("sid")}
-			}
-			if network == "ws" {
-				options := shared.M{"path": shared.Fallback(query.Get("path"), "/")}
-				if host := query.Get("host"); host != "" {
-					options["headers"] = shared.M{"Host": host}
-				}
-				config["ws-opts"] = options
-			}
-			if value := query.Get("alpn"); value != "" {
-				config["alpn"] = strings.Split(value, ",")
-			}
-		case "hysteria2", "hy2":
-			if u.User == nil || u.User.Username() == "" {
-				continue
-			}
-			password := u.User.Username()
-			if value, present := u.User.Password(); present {
-				password += ":" + value
-			}
-			config["type"], config["password"] = "hysteria2", password
-			config["sni"] = shared.Fallback(query.Get("sni"), shared.Fallback(query.Get("peer"), u.Hostname()))
-			config["skip-cert-verify"] = flag("insecure")
-			if pin := query.Get("pinSHA256"); pin != "" {
-				config["fingerprint"] = strings.ReplaceAll(pin, ":", "")
-			}
-			if obfs := query.Get("obfs"); obfs != "" {
-				config["obfs"], config["obfs-password"] = obfs, query.Get("obfs-password")
-			}
-		case "http", "https":
-			config["type"], config["tls"] = "http", u.Scheme == "https"
-			if u.User != nil {
-				config["username"] = u.User.Username()
-				config["password"], _ = u.User.Password()
-			}
-		default:
-			continue
-		}
-		identity := shared.JSONHash(config)
-		if !seen[identity] {
-			config["name"] = fmt.Sprintf("node-%d", len(nodes)+1)
-			nodes = append(nodes, SubscriptionNode{ID: identity, Name: name, Config: config})
-			seen[identity] = true
-		}
-		if len(nodes) > 64 {
-			return nil, ProxyFailure("proxy_subscription_too_large", "匹配节点超过 64 个，请收紧节点筛选条件")
+		if err := appendUniqueSubscriptionNode(&nodes, seen, name, config); err != nil {
+			return nil, true, err
 		}
 	}
-	if len(nodes) == 0 {
-		return nil, ProxyFailure("proxy_subscription_empty", "没有匹配的受支持节点；支持 VLESS TCP/WS、Hysteria2 和 HTTP/HTTPS URI 订阅")
+	return nodes, true, nil
+}
+
+var supportedClashProxyTypes = map[string]bool{
+	"vless":     true,
+	"vmess":     true,
+	"trojan":    true,
+	"ss":        true,
+	"hysteria2": true,
+	"hysteria":  true,
+	"tuic":      true,
+	"anytls":    true,
+	"http":      true,
+	"socks5":    true,
+}
+
+func normalizeClashProxy(raw map[string]any, fallbackIndex int) (string, shared.M, bool) {
+	if len(raw) == 0 {
+		return "", nil, false
 	}
-	return nodes, nil
+	normalized, ok := normalizeYAMLValue(raw).(shared.M)
+	if !ok {
+		return "", nil, false
+	}
+	proxyType := strings.ToLower(strings.TrimSpace(shared.Str(normalized["type"])))
+	switch proxyType {
+	case "hy2":
+		proxyType = "hysteria2"
+	case "shadowsocks":
+		proxyType = "ss"
+	case "https":
+		proxyType = "http"
+		normalized["tls"] = true
+	}
+	if !supportedClashProxyTypes[proxyType] {
+		return "", nil, false
+	}
+	server := strings.TrimSpace(shared.Str(normalized["server"]))
+	port, portOK := parsePortValue(normalized["port"])
+	if server == "" || strings.ContainsAny(server, "\r\n\x00") || !portOK {
+		return "", nil, false
+	}
+
+	name := strings.TrimSpace(shared.Str(normalized["name"]))
+	if name == "" {
+		name = fmt.Sprintf("节点 %d", fallbackIndex)
+	}
+	normalized["type"] = proxyType
+	normalized["server"] = server
+	normalized["port"] = port
+	for _, stripped := range []string{"name", "sub_tag", "dialer-proxy", "interface-name", "routing-mark"} {
+		delete(normalized, stripped)
+	}
+
+	if _, err := json.Marshal(normalized); err != nil {
+		return "", nil, false
+	}
+	return name, normalized, true
+}
+
+func normalizeYAMLValue(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		out := make(shared.M, len(value))
+		for k, item := range value {
+			out[k] = normalizeYAMLValue(item)
+		}
+		return out
+	case map[any]any:
+		out := make(shared.M, len(value))
+		for k, item := range value {
+			out[fmt.Sprint(k)] = normalizeYAMLValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = normalizeYAMLValue(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func parsePortValue(v any) (int, bool) {
+	switch value := v.(type) {
+	case int:
+		return value, value >= 1 && value <= 65535
+	case int64:
+		return int(value), value >= 1 && value <= 65535
+	case uint64:
+		return int(value), value >= 1 && value <= 65535
+	case float64:
+		n := int(value)
+		return n, float64(n) == value && n >= 1 && n <= 65535
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		return n, err == nil && n >= 1 && n <= 65535
+	default:
+		return 0, false
+	}
+}
+
+func appendUniqueSubscriptionNode(nodes *[]SubscriptionNode, seen map[string]bool, name string, config shared.M) error {
+	identity := shared.JSONHash(config)
+	if !seen[identity] {
+		config["name"] = fmt.Sprintf("node-%d", len(*nodes)+1)
+		*nodes = append(*nodes, SubscriptionNode{ID: identity, Name: name, Config: config})
+		seen[identity] = true
+	}
+	if len(*nodes) > maxSubscriptionNodes {
+		return ProxyFailure("proxy_subscription_too_large", "匹配节点超过 64 个，请收紧节点筛选条件")
+	}
+	return nil
 }
